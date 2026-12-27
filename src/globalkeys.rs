@@ -43,6 +43,7 @@ pub enum ListenFailure {
     /// "EventTapError" (macOS: Accessibility permission missing), ...
     Backend(String),
     /// The listener thread panicked.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Panicked,
 }
 
@@ -66,10 +67,10 @@ impl ListenFailure {
 
 /// A running (or failed) global listener.
 pub struct Listener {
-    stop: Arc<AtomicBool>,
-    /// Set to `true` by the thread once `rdev::listen` has returned, i.e. the
+    pub(crate) stop: Arc<AtomicBool>,
+    /// Set to `true` by the thread once the listener has returned, i.e. the
     /// listener is no longer delivering keys.
-    stopped: Arc<AtomicBool>,
+    pub(crate) stopped: Arc<AtomicBool>,
 }
 
 impl Listener {

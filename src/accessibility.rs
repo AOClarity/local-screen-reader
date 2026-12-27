@@ -34,12 +34,12 @@ pub const PERMISSION_MESSAGE: &str = "Accessibility permission needed — System
 pub const PERMISSION_PANE_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
-/// macOS-only FFI into ApplicationServices. Declared by hand (two `bool`-returning
-/// C functions) so we do not need a new `objc2`/`core-foundation` dependency.
+// macOS-only FFI into ApplicationServices. Declared by hand (two `bool`-returning
+// C functions) so we do not need a new `objc2`/`core-foundation` dependency.
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    /// `Boolean AXIsProcessTrusted(void)`
+    // `Boolean AXIsProcessTrusted(void)`
     fn AXIsProcessTrusted() -> bool;
 }
 
