@@ -21,6 +21,35 @@ local-screen-reader --config path.toml
 local-screen-reader --verbose
 ```
 
+## Desktop GUI
+
+The default build ships a native desktop window (egui via eframe — pure Rust,
+GL/software drawn, **no webview / Electron / Tauri**):
+
+```sh
+local-screen-reader            # no arguments: opens the GUI
+local-screen-reader --gui      # same thing, explicit
+```
+
+The window is titled **Local Screen Reader** and lets you drive the whole
+pipeline by hand:
+
+- **Base URL**, **Model** and **Timeout (s)** — editable, prefilled from the
+  loaded config (file + env overrides). Your edits apply to the next action.
+- **Read Screen** — capture the primary screen → `vlm::describe_png` → `tts::speak`.
+- **Describe Image** — path field + button: load the image file → describe → speak.
+- **Mock** — speak a stub description (exercises the TTS path only).
+- **Stop Speaking** — best-effort kill of the running speech process.
+- A **status line** ("ready", "describing…", "spoke via say", or the error)
+  and a large scrollable, selectable text area with the last description.
+
+All capture/model/speech work runs on a background thread and reports back
+over a channel, so the window never freezes; the buttons are disabled while a
+job is running. Any CLI action flag (`--once`, `--image`, `--mock`, `--models`,
+`--list-config`, `--daemon`) still runs the headless CLI path — no window is
+opened. The GUI is optional: build with `--no-default-features` (plus the
+features you want, e.g. `--features capture-x11,hotkey`) to drop it.
+
 ## Configuration
 
 `~/.config/local-screen-reader/config.toml` (or `--config <path>`):
@@ -51,6 +80,7 @@ hardcodes a cloud vendor.
 | `src/tts.rs` | cross-platform TTS (macOS `say`, Linux `espeak-ng`/`espeak`/`piper`/`spd-say`, Windows SAPI) |
 | `src/models.rs` | curated lightweight multimodal model catalog + runtime setup |
 | `src/daemon.rs` | global-hotkey listen loop (`global-hotkey`) |
+| `src/gui.rs` | native desktop GUI (egui/eframe; feature `gui`) |
 | `src/main.rs` | CLI + pipeline orchestration |
 
 ## TTS engines (auto-detected, first available)
@@ -71,6 +101,8 @@ emitted — never a silent failure.
   backend via `xcb` (feature `capture-x11`). Enable `--features capture` on
   Linux only if the pipewire dev packages are installed.
 - `global-hotkey` is feature-gated as `hotkey` (in the default set).
+- `eframe`/`egui` are feature-gated as `gui` (in the default set). Linux builds
+  link against X11/Wayland dev headers; macOS/Windows need no extra system libs.
 
 ## Testing without a display
 

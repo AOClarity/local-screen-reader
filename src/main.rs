@@ -4,6 +4,8 @@
 mod capture;
 mod config;
 mod daemon;
+#[cfg(feature = "gui")]
+mod gui;
 mod models;
 mod tts;
 mod vlm;
@@ -55,6 +57,10 @@ struct Cli {
     /// Listen for a global hotkey and run the pipeline on each press.
     #[arg(long, conflicts_with = "once")]
     daemon: bool,
+
+    /// Open the desktop GUI window (default when no action flag is given).
+    #[arg(long)]
+    gui: bool,
 
     /// Verbose diagnostics on stderr.
     #[arg(long, short)]
@@ -121,7 +127,17 @@ fn real_main() -> Result<()> {
         return run_pipeline(&cfg, cli.image.as_deref(), cli.mock, cli.verbose);
     }
 
-    // No action given: show help.
+    // Explicit --gui, or no action flag at all: open the desktop window.
+    #[cfg(feature = "gui")]
+    {
+        let cli_action = cli.once || cli.image.is_some() || cli.mock || cli.daemon;
+        if cli.gui || !cli_action {
+            return gui::run_gui(cfg, cli.verbose)
+                .map_err(|e| anyhow::anyhow!("launching the desktop GUI: {e}"));
+        }
+    }
+
+    // GUI not compiled in: show help.
     use clap::CommandFactory;
     let mut cmd = Cli::command();
     cmd.print_help().ok();

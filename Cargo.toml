@@ -39,6 +39,16 @@ xcb = { version = "1.5", optional = true }
 
 # Global hotkey for --daemon mode.
 global-hotkey = { version = "0.11", optional = true }
+# Native desktop GUI: egui via eframe (glow renderer = OpenGL/ANGLE, pure Rust,
+# no webview / Electron / Tauri). Optional so headless builds can drop it.
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "x11",
+    "wayland",
+], optional = true }
+# egui is re-exported by eframe, but we also use it directly in src/gui.rs.
+egui = { version = "0.38", default-features = false, optional = true }
 
 [features]
 # Default = direct X11 capture (xcb) + global hotkey. Cargo features cannot
@@ -46,13 +56,15 @@ global-hotkey = { version = "0.11", optional = true }
 # macOS/Windows build with `--features capture` (xcap needs no extra system
 # libraries there). On Linux `capture` additionally needs the pipewire dev
 # packages, which is why it is not in the default set.
-default = ["capture-x11", "hotkey"]
+default = ["capture-x11", "hotkey", "gui"]
 # `capture` = xcap backend (macOS / Windows; on Linux it needs
 # libpipewire-0.3-dev + libspa-0.2-dev + X11/Wayland dev headers).
 capture = ["dep:xcap"]
 # `capture-x11` = direct X11 screenshot on Linux via xcb (no extra system libs).
 capture-x11 = ["dep:xcb"]
 hotkey = ["dep:global-hotkey"]
+# `gui` = the egui/eframe desktop window (in the default set).
+gui = ["dep:eframe", "dep:egui"]
 
 [profile.release]
 opt-level = "z"
