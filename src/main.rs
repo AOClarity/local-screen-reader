@@ -6,6 +6,8 @@ mod capture;
 mod config;
 mod daemon;
 mod globalkeys;
+#[cfg(target_os = "macos")]
+mod macos_keys;
 #[cfg(feature = "gui")]
 mod gui;
 mod lens;

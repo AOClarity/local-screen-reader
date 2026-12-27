@@ -98,6 +98,16 @@ pub fn spawn(
     on_key: impl Fn(KeyEvent) + Send + 'static,
     on_error: impl Fn(ListenFailure) + Send + Sync + 'static,
 ) -> Option<Listener> {
+    // macOS uses our own CGEventTap: rdev's keycode→Key mapping calls the Text
+    // Services Manager (`TSMCurrentKeyboardInputSourceRefCreate`), which asserts
+    // it is on the main thread and traps (SIGTRAP) from the listener thread.
+    #[cfg(target_os = "macos")]
+    {
+        return crate::macos_keys::spawn(on_key, on_error);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -142,6 +152,7 @@ pub fn spawn(
             None
         }
     }
+    }
 }
 
 /// `None` when the feature is compiled out — the GUI then only handles
@@ -169,7 +180,7 @@ pub fn status_summary() -> String {
     #[cfg(all(feature = "global-keys", target_os = "macos"))]
     {
         format!(
-            "system-wide listener via rdev (accessibility: {})",
+            "system-wide listener via CGEventTap (accessibility: {})",
             crate::accessibility::status_summary()
         )
     }
@@ -188,7 +199,7 @@ pub fn status_summary() -> String {
 /// Returns `None` for keys the shortcuts do not use; callers treat those as
 /// `KeyEvent::Other`, which disarms a pending leader (like NVDA/JAWS: an
 /// unbound key after Insert cancels it).
-#[cfg(feature = "global-keys")]
+#[cfg(all(feature = "global-keys", not(target_os = "macos")))]
 pub fn rdev_key_to_event(key: rdev::Key) -> Option<KeyEvent> {
     use rdev::Key;
     Some(match key {
@@ -211,8 +222,8 @@ pub fn rdev_key_to_event(key: rdev::Key) -> Option<KeyEvent> {
     })
 }
 
-#[cfg(all(test, feature = "global-keys"))]
-mod tests {
+#[cfg(all(test, feature = "global-keys", not(target_os = "macos")))]
+mod rdev_mapping_tests {
     use super::*;
     use rdev::Key;
 
