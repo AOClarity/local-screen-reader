@@ -12,7 +12,10 @@ mod macos_keys;
 mod gui;
 mod lens;
 mod models;
+mod screen_cache;
 mod screenshare;
+mod structured;
+mod systemone;
 mod tts;
 mod vlm;
 

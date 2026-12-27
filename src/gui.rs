@@ -24,14 +24,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::accessibility;
 use crate::capture;
 use crate::config::Config;
 use crate::globalkeys;
-use crate::lens::{self, KeyAction, KeyEvent, LeaderKey, Lens};
+use crate::lens::{self, KeyAction, KeyEvent, LeaderKey, Lens, CHANGE_TOLERANCE};
+use crate::screen_cache::{ScreenCache, ScreenRecord};
 use crate::screenshare;
+use crate::systemone;
 use crate::tts;
 use crate::vlm;
 
@@ -46,16 +48,14 @@ const MOCK_DESCRIPTION: &str = "This is a mock description. \
 A page is open on the screen with a heading, a short paragraph, and a blue \
 button labeled Continue. (mock mode: no screen capture or model call was made.)";
 
-/// Default live-reading interval, in seconds.
-const DEFAULT_LIVE_SECS: u64 = 3;
+/// How often the always-on observer thread looks at the screen. Small enough
+/// to feel immediate, large enough that a `capture + hash` tick is cheap
+/// (~1-2 ms): the VLM is only called when the hash says the screen changed.
+const OBSERVER_POLL: Duration = Duration::from_millis(300);
 
-/// Minimum number of differing bits (of 64) in the screen hash that counts as
-/// "the screen changed". Ignores cursor flicker / antialiasing noise so the
-/// model is not spammed on a static screen.
-const CHANGE_TOLERANCE: u32 = 4;
-
-/// How often the background loops tick (stop-flag polling granularity).
-const TICK: Duration = Duration::from_millis(20);
+/// How often a thread waiting for a speech child polls `try_wait`
+/// (and therefore how fast "Stop Speaking" is noticed).
+const SPEECH_POLL: Duration = Duration::from_millis(20);
 
 /// What the worker thread should do.
 enum Job {
@@ -100,13 +100,20 @@ enum WorkerMsg {
     /// missing, ...). The app keeps running on in-window keys.
     #[cfg_attr(not(feature = "global-keys"), allow(dead_code))]
     GlobalListener(globalkeys::ListenFailure),
+    /// The always-on observer finished describing a screen and updated the
+    /// cache; carries the new summary for the description pane.
+    CacheUpdated(String),
 }
 
-/// A toggleable background loop (live reading) with a stop flag.
-struct Live {
+/// The always-on screen observer: capture → hash → (on change) System One +
+/// structured VLM → cache. Runs for the whole life of the app, independent of
+/// any toggle; the stop flag + join handle are kept so it is joined on exit.
+struct Observer {
     stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    /// Whether the observer is still running (cleared when it stops itself
+    /// after a capture-permission failure, or after `stop_observer`).
     running: bool,
-    secs_text: String,
 }
 
 /// State of the desktop app.
@@ -125,10 +132,18 @@ struct App {
 
     /// Leader-key / quick-key state machine.
     keys: LeaderKey,
-    /// Speech output on/off (Leader+S, like NVDA's Insert+S).
-    speech_on: bool,
-    /// Live-reading loop.
-    live: Live,
+    /// Speech output on/off (Leader+S, like NVDA's Insert+S). Shared with the
+    /// observer thread so toggling it there works live.
+    speech_on: Arc<AtomicBool>,
+    /// "▶ Auto-read changes": speak each newly described screen. The cache
+    /// always updates; only speech is gated by this flag. Shared with the
+    /// observer thread.
+    auto_read: Arc<AtomicBool>,
+    /// Always-on screen observer (started in [`App::new`]).
+    observer: Observer,
+    /// Described screens, newest last. Written by the observer and by
+    /// cache-miss lens jobs; read by cache-first key commands.
+    cache: Arc<Mutex<ScreenCache>>,
     /// Set when macOS Screen Recording is missing; drives the banner.
     permission_needed: bool,
     permission_msg: String,
@@ -175,12 +190,14 @@ impl App {
             description: String::new(),
             busy: false,
             keys: LeaderKey::new(),
-            speech_on: true,
-            live: Live {
+            speech_on: Arc::new(AtomicBool::new(true)),
+            auto_read: Arc::new(AtomicBool::new(true)),
+            observer: Observer {
                 stop: Arc::new(AtomicBool::new(false)),
+                handle: None,
                 running: false,
-                secs_text: DEFAULT_LIVE_SECS.to_string(),
             },
+            cache: Arc::new(Mutex::new(ScreenCache::new())),
             permission_needed: needs_permission,
             permission_msg: screenshare::PERMISSION_MESSAGE.to_string(),
             accessibility_needed: needs_accessibility,
@@ -190,6 +207,46 @@ impl App {
             tx,
             rx,
             speak_child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Start the always-on screen observer (once, from `run_gui`).
+    fn start_observer(&mut self, ctx: &Context) {
+        if self.observer.running {
+            return;
+        }
+        self.observer.stop.store(false, Ordering::SeqCst);
+        let stop = Arc::clone(&self.observer.stop);
+        let cfg = self.effective_config();
+        let verbose = self.verbose;
+        let tx = self.tx.clone();
+        let child_slot = Arc::clone(&self.speak_child);
+        let cache = Arc::clone(&self.cache);
+        let auto_read = Arc::clone(&self.auto_read);
+        let speech_on = Arc::clone(&self.speech_on);
+        let ctx = ctx.clone();
+
+        let handle = std::thread::spawn(move || {
+            observer_loop(
+                cfg, verbose, &tx, &child_slot, &cache, auto_read, speech_on, &stop, &ctx,
+            );
+        });
+        self.observer.handle = Some(handle);
+        self.observer.running = true;
+        if self.verbose {
+            eprintln!(
+                "[verbose] observer: started (poll {} ms)",
+                OBSERVER_POLL.as_millis()
+            );
+        }
+    }
+
+    /// Stop the observer (called when the app quits) and join it.
+    fn stop_observer(&mut self) {
+        self.observer.stop.store(true, Ordering::SeqCst);
+        self.observer.running = false;
+        if let Some(handle) = self.observer.handle.take() {
+            let _ = handle.join();
         }
     }
 
@@ -266,18 +323,6 @@ impl App {
         cfg
     }
 
-    fn live_interval(&self) -> Duration {
-        let secs = self
-            .live
-            .secs_text
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|s| *s > 0)
-            .unwrap_or(DEFAULT_LIVE_SECS);
-        Duration::from_secs(secs)
-    }
-
     fn start(&mut self, job: Job, ctx: &Context) {
         if self.busy {
             return;
@@ -287,7 +332,7 @@ impl App {
 
         let cfg = self.effective_config();
         let verbose = self.verbose;
-        let speak = self.speech_on;
+        let speak = self.speech_on.load(Ordering::SeqCst);
         let tx = self.tx.clone();
         let child_slot = Arc::clone(&self.speak_child);
         let ctx = ctx.clone();
@@ -316,144 +361,6 @@ impl App {
         });
     }
 
-    /// Start or stop the live-reading loop.
-    fn set_live(&mut self, on: bool, ctx: &Context) {
-        if on == self.live.running {
-            return;
-        }
-        if on {
-            self.live.stop.store(false, Ordering::SeqCst);
-            self.live.stop = Arc::new(AtomicBool::new(false));
-            self.live.running = true;
-            self.description.clear();
-            self.status = format!(
-                "live reading: every {}s (speaking when the screen changes)",
-                self.live_interval().as_secs()
-            );
-            self.spawn_live_loop(ctx.clone());
-        } else {
-            self.live.stop.store(true, Ordering::SeqCst);
-            self.live.running = false;
-            self.status = "live reading stopped".to_string();
-        }
-        ctx.request_repaint();
-    }
-
-    /// The live-reading worker: capture -> hash -> (only on change) describe +
-    /// speak. Runs entirely off the UI thread and exits within one tick of the
-    /// stop flag being set.
-    fn spawn_live_loop(&self, ctx: Context) {
-        let cfg = self.effective_config();
-        let verbose = self.verbose;
-        let tx = self.tx.clone();
-        let child_slot = Arc::clone(&self.speak_child);
-        let stop = Arc::clone(&self.live.stop);
-        let interval = self.live_interval();
-        let speak = self.speech_on;
-
-        std::thread::spawn(move || {
-            let mut last_hash: Option<u64> = None;
-            let mut first = true;
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                if !first {
-                    // Sleep in short slices so stopping is responsive.
-                    let mut slept = Duration::ZERO;
-                    while slept < interval {
-                        if stop.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        std::thread::sleep(TICK);
-                        slept += TICK;
-                    }
-                }
-                first = false;
-
-                let png = match capture::capture_primary_screen_png() {
-                    Ok(png) => png,
-                    Err(e) => {
-                        if let Some(hint) = screenshare::permission_hint(&e) {
-                            let _ = tx.send(WorkerMsg::PermissionNeeded(hint.to_string()));
-                            let _ = tx.send(WorkerMsg::Done {
-                                status: "live reading: screen recording permission needed"
-                                    .to_string(),
-                                warning: None,
-                            });
-                            ctx.request_repaint();
-                            stop.store(true, Ordering::SeqCst);
-                            return;
-                        }
-                        let _ = tx.send(WorkerMsg::Status(format!(
-                            "live reading: capture failed: {e:#}"
-                        )));
-                        ctx.request_repaint();
-                        continue;
-                    }
-                };
-
-                let Some(hash) = lens::screen_hash(&png) else {
-                    let _ = tx.send(WorkerMsg::Status(
-                        "live reading: could not decode the screenshot".to_string(),
-                    ));
-                    ctx.request_repaint();
-                    continue;
-                };
-
-                if let Some(prev) = last_hash {
-                    if !lens::screen_changed(prev, hash, CHANGE_TOLERANCE) {
-                        if verbose {
-                            eprintln!(
-                                "[verbose] live: screen unchanged (distance {}) → skipping model",
-                                lens::hash_distance(prev, hash)
-                            );
-                        }
-                        continue;
-                    }
-                }
-                last_hash = Some(hash);
-
-                if verbose {
-                    eprintln!(
-                        "[verbose] live: screen changed → describing ({})",
-                        capture::describe_png(&png)
-                    );
-                }
-                let _ = tx.send(WorkerMsg::Status("live: screen changed, describing…".into()));
-                match vlm::describe_png(&cfg, &png, verbose) {
-                    Ok(d) => {
-                        let _ = tx.send(WorkerMsg::Description(d.clone()));
-                        if speak {
-                            let _ = tx.send(WorkerMsg::Status("live: speaking…".into()));
-                            let outcome = speak_with_slot(&d, verbose, &child_slot);
-                            let _ = tx.send(WorkerMsg::Done {
-                                status: format!(
-                                    "live: new screen — {}",
-                                    outcome
-                                        .warning
-                                        .unwrap_or_else(|| "spoke".to_string())
-                                ),
-                                warning: None,
-                            });
-                        } else {
-                            let _ = tx.send(WorkerMsg::Done {
-                                status: "live: new screen (speech off)".to_string(),
-                                warning: None,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(WorkerMsg::Status(format!(
-                            "live: describing failed: {e:#}"
-                        )));
-                    }
-                }
-                ctx.request_repaint();
-            }
-        });
-    }
-
     /// Best-effort stop of the speech child process.
     fn stop_speaking(&mut self) {
         let mut guard = match self.speak_child.lock() {
@@ -473,6 +380,75 @@ impl App {
         }
     }
 
+    /// Answer one lens "cache-first": capture the screen, hash it, and serve
+    /// from the always-on observer's cache if it has a record for (or near)
+    /// that hash — instant, no model call. On a cache miss, fall back to the
+    /// full capture → describe → speak job.
+    fn start_cached_lens(&mut self, lens: Lens, ctx: &Context) {
+        let cfg = self.effective_config();
+        let verbose = self.verbose;
+        let speak = self.speech_on.load(Ordering::SeqCst);
+        let tx = self.tx.clone();
+        let child_slot = Arc::clone(&self.speak_child);
+        let cache = Arc::clone(&self.cache);
+        let ctx = ctx.clone();
+
+        self.busy = true;
+        self.status = format!("{}: reading screen…", lens.name());
+
+        std::thread::spawn(move || {
+            // 1) Fast path: the observer already described this screen.
+            if let Ok(png) = capture::capture_primary_screen_png() {
+                if let Some(hash) = lens::screen_hash(&png) {
+                    if let Ok(c) = cache.lock() {
+                        if let Some(rec) = c.best_for(hash).cloned() {
+                            let text = lens_text(&lens, &rec);
+                            let _ = tx.send(WorkerMsg::Description(text.clone()));
+                            let _ = tx.send(WorkerMsg::Status(format!(
+                                "{}: from cache (kind: {})",
+                                lens.name(),
+                                if rec.kind.is_empty() { "—" } else { &rec.kind }
+                            )));
+                            if speak && !text.is_empty() {
+                                let outcome = speak_with_slot(&text, verbose, &child_slot);
+                                let _ = tx.send(WorkerMsg::Done {
+                                    status: format!(
+                                        "{}: {}",
+                                        lens.name(),
+                                        outcome.warning.unwrap_or_else(|| "spoke (cached)".into())
+                                    ),
+                                    warning: None,
+                                });
+                            } else {
+                                let _ = tx.send(WorkerMsg::Done {
+                                    status: format!("{}: from cache (speech off)", lens.name()),
+                                    warning: None,
+                                });
+                            }
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // 2) Cache miss → full job.
+            let status_send = |s: String| {
+                let _ = tx.send(WorkerMsg::Status(s));
+            };
+            let result = run_job(&Job::Lens(lens), &cfg, verbose, speak, &tx, &child_slot, &status_send);
+            let done = match result {
+                Ok((status, warning)) => WorkerMsg::Done { status, warning },
+                Err(e) => WorkerMsg::Done {
+                    status: format!("error: {e:#}"),
+                    warning: None,
+                },
+            };
+            let _ = tx.send(done);
+            ctx.request_repaint();
+        });
+    }
+
     /// Poll the worker channel and fold messages into UI state.
     fn drain_messages(&mut self, ctx: &Context) -> bool {
         let mut any = false;
@@ -481,6 +457,7 @@ impl App {
             match msg {
                 WorkerMsg::Status(s) => self.status = s,
                 WorkerMsg::Description(d) => self.description = d,
+                WorkerMsg::CacheUpdated(d) => self.description = d,
                 WorkerMsg::PermissionNeeded(m) => {
                     self.permission_needed = true;
                     self.permission_msg = m;
@@ -543,12 +520,13 @@ impl App {
                     Lens::Tables => "quick key T",
                 };
                 self.last_action = format!("{} — {chord}", lens.name());
-                self.start(Job::Lens(lens), ctx);
+                self.start_cached_lens(lens, ctx);
             }
             KeyAction::ToggleSpeech => {
-                self.speech_on = !self.speech_on;
+                let on = !self.speech_on.load(Ordering::SeqCst);
+                self.speech_on.store(on, Ordering::SeqCst);
                 self.last_action = "toggle speech".to_string();
-                self.status = if self.speech_on {
+                self.status = if on {
                     "speech on".to_string()
                 } else {
                     "speech off (descriptions still update)".to_string()
@@ -645,6 +623,153 @@ fn key_to_event(key: Key) -> Option<KeyEvent> {
     })
 }
 
+/// The always-on observer loop: capture → hash → (on change) System One
+/// classify + structured VLM describe → cache → (if auto-read) speak.
+///
+/// Runs off the UI thread for the whole life of the app; polls [`OBSERVER_POLL`]
+/// so a screen change is picked up within ~300 ms and described immediately —
+/// there is no fixed interval gate. `speech_on` / `auto_read` are read fresh
+/// each pass so the user's toggles apply live.
+fn observer_loop(
+    cfg: Config,
+    verbose: bool,
+    tx: &Sender<WorkerMsg>,
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    cache: &Arc<Mutex<ScreenCache>>,
+    auto_read: Arc<AtomicBool>,
+    speech_on: Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    ctx: &Context,
+) {
+    let mut last_hash: Option<u64> = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let png = match capture::capture_primary_screen_png() {
+            Ok(png) => png,
+            Err(e) => {
+                if let Some(hint) = screenshare::permission_hint(&e) {
+                    let _ = tx.send(WorkerMsg::PermissionNeeded(hint.to_string()));
+                    let _ = tx.send(WorkerMsg::Done {
+                        status: "screen recording permission needed".to_string(),
+                        warning: None,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+                let _ = tx.send(WorkerMsg::Status(format!("capture failed: {e:#}")));
+                ctx.request_repaint();
+                std::thread::sleep(OBSERVER_POLL);
+                continue;
+            }
+        };
+
+        let Some(hash) = lens::screen_hash(&png) else {
+            let _ = tx.send(WorkerMsg::Status("could not decode the screenshot".to_string()));
+            ctx.request_repaint();
+            std::thread::sleep(OBSERVER_POLL);
+            continue;
+        };
+
+        if let Some(prev) = last_hash {
+            if !lens::screen_changed(prev, hash, CHANGE_TOLERANCE) {
+                std::thread::sleep(OBSERVER_POLL);
+                continue;
+            }
+        }
+        last_hash = Some(hash);
+
+        let _ = tx.send(WorkerMsg::Status("reading screen…".to_string()));
+
+        // System One: classify the screen (best-effort, off the critical path).
+        let (kind, kind_conf) = if cfg.decision_enabled {
+            match systemone::classify_screen(&cfg.decision_url, &png, cfg.decision_timeout_secs) {
+                Ok((k, c)) => (k, c),
+                Err(_) => (String::new(), 0.0),
+            }
+        } else {
+            (String::new(), 0.0)
+        };
+
+        // Structured VLM: one call answers every lens.
+        let screen = match vlm::describe_screen_structured(&cfg, &png, verbose) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::Status(format!("describing failed: {e:#}")));
+                ctx.request_repaint();
+                std::thread::sleep(OBSERVER_POLL);
+                continue;
+            }
+        };
+
+        // System One: verify the description (best-effort).
+        let (accurate, accurate_prob) =
+            if cfg.decision_enabled && !screen.summary.trim().is_empty() {
+                match systemone::verify_description(
+                    &cfg.decision_url,
+                    &png,
+                    &screen.summary,
+                    cfg.decision_timeout_secs,
+                ) {
+                    Ok(p) => (Some(p >= 0.5), p),
+                    Err(_) => (None, 0.0),
+                }
+            } else {
+                (None, 0.0)
+            };
+
+        let at_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        if let Ok(mut c) = cache.lock() {
+            c.insert(ScreenRecord {
+                hash,
+                at_secs,
+                title: screen.title.clone(),
+                summary: screen.summary.clone(),
+                headings: screen.headings.clone(),
+                links: screen.links.clone(),
+                buttons: screen.buttons.clone(),
+                fields: screen.fields.clone(),
+                tables: screen.tables.clone(),
+                kind: kind.clone(),
+                kind_conf,
+                accurate,
+                accurate_prob,
+            });
+        }
+
+        let _ = tx.send(WorkerMsg::CacheUpdated(screen.summary.clone()));
+
+        if auto_read.load(Ordering::SeqCst) && speech_on.load(Ordering::SeqCst) {
+            if !screen.summary.trim().is_empty() {
+                let _ = tx.send(WorkerMsg::Status("speaking…".to_string()));
+                let outcome = speak_with_slot(&screen.summary, verbose, child_slot);
+                let _ = tx.send(WorkerMsg::Done {
+                    status: format!(
+                        "read: {}",
+                        outcome.warning.unwrap_or_else(|| "spoke".to_string())
+                    ),
+                    warning: None,
+                });
+            }
+        } else {
+            let _ = tx.send(WorkerMsg::Done {
+                status: format!(
+                    "screen read (kind: {})",
+                    if kind.is_empty() { "—".to_string() } else { kind.clone() }
+                ),
+                warning: None,
+            });
+        }
+        ctx.request_repaint();
+    }
+}
+
 /// Run one job on the worker thread. Returns the final status line (and an
 /// optional warning), or an error.
 fn run_job(
@@ -726,6 +851,51 @@ fn run_job(
         (base, outcome.warning)
     };
     Ok((status_line, warning))
+}
+
+/// Waits for the speech child that was published into `slot`, **without ever
+/// holding the slot mutex across the wait** — otherwise the UI thread's
+/// "Stop Speaking" button (`App::stop_speaking`) would block on the mutex
+/// instead of killing the child.
+///
+/// Publishes `child` into `slot`, then polls `try_wait` in a loop: each
+/// iteration locks the slot, checks whether a child is still there and whether
+/// it has exited, then drops the guard before sleeping. Returning `None` means
+/// the stopper took the child (the slot is empty) — the caller reports
+/// "speech stopped" instead of an engine exit status.
+fn wait_or_stop(
+    slot: &Arc<Mutex<Option<std::process::Child>>>,
+    child: std::process::Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    {
+        let mut guard = slot.lock().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "speech slot poisoned")
+        })?;
+        *guard = Some(child);
+    }
+    loop {
+        {
+            let mut guard = slot.lock().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::Other, "speech slot poisoned")
+            })?;
+            let Some(slot_child) = guard.as_mut() else {
+                // `stop_speaking` took the child out and killed it.
+                return Ok(None);
+            };
+            match slot_child.try_wait() {
+                Ok(Some(status)) => {
+                    *guard = None;
+                    return Ok(Some(status));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    *guard = None;
+                    return Err(e);
+                }
+            }
+        }
+        std::thread::sleep(SPEECH_POLL);
+    }
 }
 
 /// Speak `text` while publishing the child process into `slot`, so the GUI's
@@ -817,36 +987,24 @@ fn speak_with_slot(
         }
     }
 
-    // Wait for the child. Whoever holds the slot lock owns the child, so the
-    // UI thread can never read a stale pid.
-    let status = match slot.lock() {
-        Ok(mut guard) => {
-            *guard = Some(child);
-            let st = guard.as_mut().map(|c| c.wait());
-            *guard = None;
-            match st {
-                Some(Ok(st)) => st,
-                Some(Err(e)) => {
-                    return tts::SpeakOutcome {
-                        engine: Some(engine.name),
-                        spoke: false,
-                        warning: Some(format!("waiting for tts engine failed ({e})")),
-                    }
-                }
-                None => return tts::speak(text, verbose),
-            }
+    // Wait for the child through the shared slot: `wait_or_stop` publishes the
+    // child, polls `try_wait` in slices, and drops the mutex between slices so
+    // the UI thread's "Stop Speaking" can take and kill it at any moment.
+    let status = match wait_or_stop(slot, child) {
+        Ok(Some(st)) => st,
+        Ok(None) => {
+            // The stopper took the child and killed it.
+            return tts::SpeakOutcome {
+                engine: Some(engine.name),
+                spoke: false,
+                warning: Some("speech stopped".to_string()),
+            };
         }
-        Err(_) => {
-            // Slot poisoned: wait without the stop-button handle.
-            match child.wait() {
-                Ok(st) => st,
-                Err(e) => {
-                    return tts::SpeakOutcome {
-                        engine: Some(engine.name),
-                        spoke: false,
-                        warning: Some(format!("waiting for tts engine failed ({e})")),
-                    }
-                }
+        Err(e) => {
+            return tts::SpeakOutcome {
+                engine: Some(engine.name),
+                spoke: false,
+                warning: Some(format!("waiting for tts engine failed ({e})")),
             }
         }
     };
@@ -863,6 +1021,39 @@ fn speak_with_slot(
             spoke: false,
             warning: Some(format!("TTS engine exited with {status}")),
         }
+    }
+}
+
+/// Answer one lens from the cached screen record — the "instant" path. No
+/// model call: the always-on observer already read the screen.
+///
+/// `SayAll`/`ReadWindow` → the full summary, `WindowTitle` → the title,
+/// `Elements` → the links and buttons, the quick keys → their own list.
+/// An empty *list* answers "(none on this screen)" — see [`list_text`].
+pub fn lens_text(lens: &Lens, r: &ScreenRecord) -> String {
+    match lens {
+        Lens::SayAll | Lens::ReadWindow => r.summary.clone(),
+        Lens::WindowTitle => r.title.clone(),
+        Lens::Elements => {
+            let mut parts = Vec::new();
+            parts.extend(r.links.iter().cloned());
+            parts.extend(r.buttons.iter().cloned());
+            join_list(parts)
+        }
+        Lens::Headings => join_list(r.headings.clone()),
+        Lens::Links => join_list(r.links.clone()),
+        Lens::Buttons => join_list(r.buttons.clone()),
+        Lens::Fields => join_list(r.fields.clone()),
+        Lens::Tables => join_list(r.tables.clone()),
+    }
+}
+
+/// Join a list of items for speech; an empty list is announced as such.
+fn join_list(items: Vec<String>) -> String {
+    if items.is_empty() {
+        "(none on this screen)".to_string()
+    } else {
+        items.join("; ")
     }
 }
 
@@ -891,7 +1082,7 @@ impl eframe::App for App {
         if self.drain_messages(ctx) {
             ctx.request_repaint();
         }
-        if self.busy || self.live.running {
+        if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         // If the global listener thread exited (its backend died), report it
@@ -918,8 +1109,7 @@ impl eframe::App for App {
     /// event loop alive).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_global_keys();
-        self.live.stop.store(true, Ordering::SeqCst);
-        self.live.running = false;
+        self.stop_observer();
     }
 
     /// Called each time the UI needs repainting.
@@ -944,7 +1134,7 @@ impl eframe::App for App {
                         .color(egui::Color32::from_rgb(255, 185, 60)),
                 );
                 }
-                if !self.speech_on {
+                if !self.speech_on.load(Ordering::SeqCst) {
                     ui.label(RichText::new("🔇 speech off").strong());
                 }
             });
@@ -1016,32 +1206,45 @@ impl eframe::App for App {
             });
             ui.add_space(4.0);
 
-            // Live reading: toggle + interval (seconds).
+            // Auto-read: whether newly-described screens are spoken. The
+            // always-on observer keeps the cache current either way.
             ui.horizontal_wrapped(|ui| {
+                let auto = self.auto_read.load(Ordering::SeqCst);
                 if ui
-                    .button(if self.live.running {
-                        "⏹ Stop live reading"
+                    .button(if auto {
+                        "⏹ Auto-read changes"
                     } else {
-                        "▶ Live reading"
+                        "▶ Auto-read changes"
                     })
                     .clicked()
                 {
-                    self.set_live(!self.live.running, &ctx);
+                    self.auto_read.store(!auto, Ordering::SeqCst);
+                    self.status = if auto {
+                        "auto-read off: new screens are cached silently".to_string()
+                    } else {
+                        "auto-read on: new screens are spoken".to_string()
+                    };
                 }
-                ui.label("every");
-                ui.add_enabled(
-                    !self.live.running,
-                    TextEdit::singleline(&mut self.live.secs_text)
-                        .hint_text("3")
-                        .desired_width(56.0),
-                );
-                ui.label("s");
-                if self.live.running {
-                    ui.label(
-                        RichText::new("(re-captures; only calls the model when the screen changes)")
-                            .weak(),
-                    );
-                }
+                let cache_line = match self.cache.lock() {
+                    Ok(c) => match c.latest() {
+                        Some(r) => {
+                            let verdict = match r.accurate {
+                                Some(true) => format!("verified ({:.0}%)", r.accurate_prob * 100.0),
+                                Some(false) => format!("unverified ({:.0}%)", r.accurate_prob * 100.0),
+                                None => "unchecked".to_string(),
+                            };
+                            format!(
+                                "cache: {} screens · kind: {} · {}",
+                                c.len(),
+                                if r.kind.is_empty() { "—" } else { r.kind.as_str() },
+                                verdict
+                            )
+                        }
+                        None => "cache: 0 screens".to_string(),
+                    },
+                    Err(_) => "cache: locked".to_string(),
+                };
+                ui.label(RichText::new(cache_line).weak());
             });
             ui.add_space(4.0);
 
@@ -1215,11 +1418,13 @@ pub fn run_gui(cfg: Config, verbose: bool) -> eframe::Result<()> {
         "Local Screen Reader",
         options,
         // eframe 0.38's `AppCreator` returns `Result<Box<dyn App>, Box<dyn Error + Send + Sync>>`.
-        Box::new(move |_cc| {
-            // Start the system-wide keyboard listener before the first frame,
-            // so the leader key works from the moment the window appears.
+        Box::new(move |cc| {
+            // Start the system-wide keyboard listener and the always-on screen
+            // observer before the first frame, so both are live from the
+            // moment the window appears.
             let mut app = App::new(cfg, verbose);
             app.start_global_keys();
+            app.start_observer(&cc.egui_ctx);
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )

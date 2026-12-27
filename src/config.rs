@@ -10,6 +10,11 @@ pub const DEFAULT_PROMPT: &str =
     "Describe the screen for a blind user. Read visible text and explain the layout.";
 pub const DEFAULT_MAX_TOKENS: u32 = 512;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+/// Local System One decision model (d1-2B) used to classify the screen and
+/// verify the VLM description. Off the critical path: if it is unreachable
+/// the reader still caches and speaks.
+pub const DEFAULT_DECISION_URL: &str = "http://127.0.0.1:8092";
+pub const DEFAULT_DECISION_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -26,6 +31,28 @@ pub struct Config {
     /// Optional hotkey string for --daemon mode, e.g. "CommandOrControl+Alt+D".
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    /// Base URL of the local System One decision model (`POST /v1/systemone`).
+    #[serde(default = "default_decision_url")]
+    pub decision_url: String,
+    /// Whether to ask System One to classify / verify each new screen.
+    /// Best effort: a failure is never fatal.
+    #[serde(default = "default_decision_enabled")]
+    pub decision_enabled: bool,
+    /// Per-call timeout for System One (it answers in ~120 ms when up).
+    #[serde(default = "default_decision_timeout_secs")]
+    pub decision_timeout_secs: u64,
+}
+
+fn default_decision_url() -> String {
+    DEFAULT_DECISION_URL.to_string()
+}
+
+fn default_decision_enabled() -> bool {
+    true
+}
+
+fn default_decision_timeout_secs() -> u64 {
+    DEFAULT_DECISION_TIMEOUT_SECS
 }
 
 fn default_hotkey() -> String {
@@ -54,6 +81,9 @@ impl Default for Config {
             max_tokens: DEFAULT_MAX_TOKENS,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             hotkey: default_hotkey(),
+            decision_url: default_decision_url(),
+            decision_enabled: default_decision_enabled(),
+            decision_timeout_secs: default_decision_timeout_secs(),
         }
     }
 }
@@ -125,12 +155,28 @@ impl Config {
                 self.prompt = v;
             }
         }
+        if let Ok(v) = std::env::var("LSR_DECISION_URL") {
+            if !v.trim().is_empty() {
+                self.decision_url = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_DECISION_ENABLED") {
+            // Accepts 1/0, true/false, on/off, yes/no.
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => self.decision_enabled = true,
+                "0" | "false" | "off" | "no" => self.decision_enabled = false,
+                _ => {}
+            }
+        }
     }
 
     /// Trailing slashes on base_url would produce `//chat/completions`.
     fn normalize(&mut self) {
         while self.base_url.ends_with('/') {
             self.base_url.pop();
+        }
+        while self.decision_url.ends_with('/') {
+            self.decision_url.pop();
         }
     }
 
@@ -142,7 +188,7 @@ impl Config {
             format!("\"<set: {} chars>\"", self.api_key.len())
         };
         format!(
-            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\n",
+            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\n",
             self.base_url,
             self.model,
             masked,
@@ -150,6 +196,9 @@ impl Config {
             self.max_tokens,
             self.timeout_secs,
             self.hotkey,
+            self.decision_url,
+            self.decision_enabled,
+            self.decision_timeout_secs,
         )
     }
 }

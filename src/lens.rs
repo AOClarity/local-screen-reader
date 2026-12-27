@@ -266,6 +266,12 @@ pub fn screen_hash(png: &[u8]) -> Option<u64> {
     Some(hash)
 }
 
+/// Minimum differing bits (of 64) that counts as "the screen changed".
+/// Ignores cursor flicker / antialiasing noise (0-2 bits) so the model is not
+/// spammed on a static screen. Shared by the observer, the screen cache and
+/// the CLI `--live` loop.
+pub const CHANGE_TOLERANCE: u32 = 4;
+
 /// How many bits differ between two hashes (Hamming distance).
 pub fn hash_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()

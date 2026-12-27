@@ -13,6 +13,39 @@ use crate::config::Config;
 /// the prompt text plus an `image_url` data URL (`data:image/png;base64,...`).
 /// Returns the trimmed text of `choices[0].message.content`.
 pub fn describe_png(cfg: &Config, png: &[u8], verbose: bool) -> Result<String> {
+    post_chat(cfg, png, &cfg.prompt, verbose)
+}
+
+/// The **structured** call: one VLM request that answers every lens at once.
+///
+/// Sends `crate::structured::STRUCTURED_PROMPT` instead of the lens prompt and
+/// parses the reply into a [`StructuredScreen`] (tolerant parser — non-JSON
+/// output degrades to the raw text as `summary`).
+pub fn describe_screen_structured(
+    cfg: &Config,
+    png: &[u8],
+    verbose: bool,
+) -> Result<crate::structured::StructuredScreen> {
+    let raw = post_chat(cfg, png, crate::structured::STRUCTURED_PROMPT, verbose)?;
+    let screen = crate::structured::parse_structured(&raw);
+    if verbose {
+        eprintln!(
+            "[verbose] vlm: structured screen title={:?} summary={} chars headings={} links={} buttons={} fields={} tables={}",
+            screen.title,
+            screen.summary.len(),
+            screen.headings.len(),
+            screen.links.len(),
+            screen.buttons.len(),
+            screen.fields.len(),
+            screen.tables.len(),
+        );
+    }
+    Ok(screen)
+}
+
+/// POST one chat/completions request with `prompt` and the PNG, returning the
+/// trimmed assistant text.
+fn post_chat(cfg: &Config, png: &[u8], prompt: &str, verbose: bool) -> Result<String> {
     let url = format!("{}/chat/completions", cfg.base_url);
     let data_url = format!(
         "data:image/png;base64,{}",
@@ -25,7 +58,7 @@ pub fn describe_png(cfg: &Config, png: &[u8], verbose: bool) -> Result<String> {
             {
                 "role": "user",
                 "content": [
-                    { "type": "text", "text": cfg.prompt },
+                    { "type": "text", "text": prompt },
                     { "type": "image_url", "image_url": { "url": data_url } }
                 ]
             }
@@ -39,7 +72,7 @@ pub fn describe_png(cfg: &Config, png: &[u8], verbose: bool) -> Result<String> {
         eprintln!(
             "[verbose] POST {url} model={} prompt_len={} image_bytes={}",
             cfg.model,
-            cfg.prompt.len(),
+            prompt.len(),
             png.len()
         );
     }
