@@ -6,7 +6,9 @@ mod config;
 mod daemon;
 #[cfg(feature = "gui")]
 mod gui;
+mod lens;
 mod models;
+mod screenshare;
 mod tts;
 mod vlm;
 
@@ -62,6 +64,17 @@ struct Cli {
     #[arg(long)]
     gui: bool,
 
+    /// Realtime reading, headless: re-capture the screen every SECS seconds and
+    /// describe + speak it only when it actually changed (default 3).
+    #[arg(
+        long,
+        value_name = "SECS",
+        num_args = 0..=1,
+        default_missing_value = "3",
+        conflicts_with = "once"
+    )]
+    live: Option<u64>,
+
     /// Verbose diagnostics on stderr.
     #[arg(long, short)]
     verbose: bool,
@@ -116,7 +129,15 @@ fn real_main() -> Result<()> {
         print!("{}", cfg.render());
         println!("# tts engine: {}", tts::engine_summary());
         println!("# capture backend: {}", capture_backend());
+        println!("# screen recording permission: {}", screenshare::status_summary());
         return Ok(());
+    }
+
+    if let Some(secs) = cli.live {
+        if secs == 0 {
+            anyhow::bail!("--live needs a positive interval in seconds");
+        }
+        return run_live(&cfg, secs, cli.verbose);
     }
 
     if cli.daemon {
@@ -130,7 +151,7 @@ fn real_main() -> Result<()> {
     // Explicit --gui, or no action flag at all: open the desktop window.
     #[cfg(feature = "gui")]
     {
-        let cli_action = cli.once || cli.image.is_some() || cli.mock || cli.daemon;
+        let cli_action = cli.once || cli.image.is_some() || cli.mock || cli.daemon || cli.live.is_some();
         if cli.gui || !cli_action {
             return gui::run_gui(cfg, cli.verbose)
                 .map_err(|e| anyhow::anyhow!("launching the desktop GUI: {e}"));
@@ -143,6 +164,92 @@ fn real_main() -> Result<()> {
     cmd.print_help().ok();
     println!();
     Ok(())
+}
+
+/// `--live [SECS]`: realtime reading, headless.
+///
+/// Loop: capture the primary screen → hash it with a cheap 8x8 difference hash
+/// (`lens::screen_hash`) → call the model and speak ONLY when the hash differs
+/// from the last one by at least `CHANGE_TOLERANCE` bits. An unchanged screen
+/// therefore never hits the model. Ctrl+C to stop.
+pub fn run_live(cfg: &Config, interval_secs: u64, verbose: bool) -> Result<()> {
+    use lens::{screen_changed, screen_hash};
+
+    /// Different bits (out of 64) that count as a change; ignores cursor
+    /// flicker / antialiasing noise.
+    const CHANGE_TOLERANCE: u32 = 4;
+
+    let interval = std::time::Duration::from_secs(interval_secs.max(1));
+    if verbose {
+        eprintln!(
+            "[verbose] live reading: every {}s, base_url={} model={}",
+            interval.as_secs(),
+            cfg.base_url,
+            cfg.model
+        );
+    }
+    if screenshare::needs_permission() {
+        eprintln!("warning: {}", screenshare::PERMISSION_MESSAGE);
+        eprintln!(
+            "warning: open it with: open '{}'",
+            screenshare::PERMISSION_PANE_URL
+        );
+    }
+
+    let mut last_hash: Option<u64> = None;
+    let mut first = true;
+    loop {
+        if !first {
+            std::thread::sleep(interval);
+        }
+        first = false;
+
+        let png = match capture::capture_primary_screen_png() {
+            Ok(png) => png,
+            Err(e) => {
+                eprintln!("error: could not capture the screen: {e:#}");
+                if e.to_string().contains(screenshare::PERMISSION_MESSAGE) {
+                    eprintln!("note: {}", screenshare::PERMISSION_MESSAGE);
+                }
+                continue;
+            }
+        };
+
+        let Some(hash) = screen_hash(&png) else {
+            eprintln!("error: could not decode the screenshot for change detection");
+            continue;
+        };
+
+        if let Some(prev) = last_hash {
+            if !screen_changed(prev, hash, CHANGE_TOLERANCE) {
+                if verbose {
+                    eprintln!(
+                        "[verbose] screen unchanged (hash distance {}) → skipping model",
+                        lens::hash_distance(prev, hash)
+                    );
+                }
+                continue;
+            }
+        }
+        last_hash = Some(hash);
+
+        if verbose {
+            eprintln!(
+                "[verbose] screen changed → describing ({})",
+                capture::describe_png(&png)
+            );
+        }
+        match vlm::describe_png(cfg, &png, verbose) {
+            Ok(d) => {
+                println!("{d}");
+                let outcome = tts::speak(&d, verbose);
+                if let Some(w) = outcome.warning {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Err(e) => eprintln!("error: describing the screen: {e:#}"),
+        }
+    }
 }
 
 /// The capture -> describe -> speak pipeline shared by `--once` and `--daemon`.

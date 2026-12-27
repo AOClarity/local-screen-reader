@@ -17,9 +17,24 @@ local-screen-reader --once --mock     # stub description (tests the TTS path)
 local-screen-reader --models          # print the curated BYO-model catalog
 local-screen-reader --list-config     # print effective config
 local-screen-reader --daemon          # global hotkey (default Ctrl/Cmd+Alt+D) mode
+local-screen-reader --live [SECS]     # realtime reading: re-read only when the screen changes
 local-screen-reader --config path.toml
 local-screen-reader --verbose
 ```
+
+### Build
+
+```sh
+# Linux (default features: xcb X11 capture + hotkey + GUI)
+cargo build --release
+
+# macOS / Windows (xcap capture backend)
+cargo build --release --features capture
+```
+
+`capture` (the `xcap` backend) is not in the default feature set because on
+Linux it needs the pipewire dev packages; macOS and Windows need it to have any
+capture backend at all, hence `--features capture` there.
 
 ## Desktop GUI
 
@@ -49,6 +64,95 @@ job is running. Any CLI action flag (`--once`, `--image`, `--mock`, `--models`,
 `--list-config`, `--daemon`) still runs the headless CLI path — no window is
 opened. The GUI is optional: build with `--no-default-features` (plus the
 features you want, e.g. `--features capture-x11,hotkey`) to drop it.
+
+
+## Keyboard shortcuts (JAWS/NVDA-style)
+
+The GUI window implements the screen-reader **leader key** convention: press
+**Insert** or **Caps Lock** first, then a command key within 2 seconds. (If your
+keyboard has no Insert key, map Caps Lock to Insert with your desktop's keyboard
+settings, or press Caps Lock itself — egui reports it as a leader too.)
+
+| Leader + key | Action |
+|--------------|--------|
+| **Insert / Caps Lock**, then **↓** | Say all — capture the primary screen, describe it, speak it |
+| **Insert / Caps Lock**, then **T** | Window title — just the title / title bar text |
+| **Insert / Caps Lock**, then **F7** | Elements list — links and buttons on screen |
+| **Insert / Caps Lock**, then **B** | Read window — describe the active window |
+| **Insert / Caps Lock**, then **S** | Toggle speech on/off |
+| **Insert / Caps Lock**, then **F4** | Quit the app |
+| **Insert / Caps Lock**, then **Space** | Toggle quick-key mode |
+
+While **quick-key mode** is on (a small `⌨ QUICK KEYS ON` indicator shows in the
+GUI header), single letters act on the current screen:
+
+| Quick key | Action |
+|-----------|--------|
+| **H** | Headings |
+| **K** | Links |
+| **B** | Buttons |
+| **F** | Form fields |
+| **T** | Tables |
+| **Escape** | Leave quick-key mode |
+
+Each command re-captures the primary screen and asks the model a targeted
+prompt (the instruction is appended to your configured `prompt`), shows the
+result in the description pane and in the status line's *last action* entry, and
+speaks it when speech is on. Shortcuts are **ignored while a text field has
+focus** (Base URL / Model / Timeout / Image), so typing is never hijacked. The
+same table is available in the GUI under the collapsible **Keyboard shortcuts**
+panel.
+
+The leader/quick-key state machine lives in `src/lens.rs` and is unit-tested
+(`cargo test`).
+
+## Realtime reading
+
+Toggle **Live reading** in the GUI (plus the interval field, seconds, default
+3), or run it headlessly:
+
+```sh
+local-screen-reader --live        # 3 s interval
+local-screen-reader --live 5      # 5 s interval
+```
+
+Every interval the worker thread captures the primary screen and computes a
+**cheap 64-bit difference hash** of it (`lens::screen_hash`): the PNG is decoded
+to an 8×8 grayscale thumbnail, and each pixel becomes one bit of "brighter than
+the average brightness". The model is called — and the description updated and
+spoken — **only when the hash differs from the previous capture by at least 4
+of 64 bits** (`lens::screen_changed`, tolerance `CHANGE_TOLERANCE`). An unchanged
+screen, or a 1–2 bit flicker (cursor blink, antialiasing), never reaches the
+model, so a static screen costs one cheap screenshot per interval and zero
+model calls.
+
+The loop runs off the UI thread (same `std::sync::mpsc` worker pattern as the
+buttons) and stops cleanly: toggling **Live reading** off sets an `AtomicBool`
+stop flag that the loop checks every 20 ms and between captures, so the UI
+never blocks. In the headless `--live` mode, Ctrl+C stops it.
+
+## macOS Screen Recording permission
+
+macOS requires every process to be granted **Screen Recording** before it may
+read the screen; without it a capture comes back blank or fails.
+
+Before each capture, `src/screenshare.rs` asks `core-graphics`'s
+`ScreenCaptureAccess::preflight()` (macOS only — on Linux/Windows this module
+compiles to no-ops and `core-graphics` is not even built, it is under
+`[target.'cfg(target_os = "macos")'.dependencies]`). If the permission is
+missing it calls `.request()` to raise the system prompt, and:
+
+- the GUI shows a banner — **"Screen Recording permission needed — System
+  Settings → Privacy & Security → Screen Recording"** — with an **Open System
+  Settings…** button that runs
+  `open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture`
+  and a **Re-check permission** button;
+- any capture that fails because of the permission is reported with that
+  guidance instead of a generic "capture failed" error (the CLI `--once` path
+  includes it too, and `--list-config` prints the current permission state).
+
+After granting the permission, restart `local-screen-reader` (macOS only
+re-evaluates the grant when the process restarts).
 
 ## Configuration
 
@@ -80,7 +184,9 @@ hardcodes a cloud vendor.
 | `src/tts.rs` | cross-platform TTS (macOS `say`, Linux `espeak-ng`/`espeak`/`piper`/`spd-say`, Windows SAPI) |
 | `src/models.rs` | curated lightweight multimodal model catalog + runtime setup |
 | `src/daemon.rs` | global-hotkey listen loop (`global-hotkey`) |
-| `src/gui.rs` | native desktop GUI (egui/eframe; feature `gui`) |
+| `src/gui.rs` | native desktop GUI (egui/eframe; feature `gui`): leader keys, live reading, permission banner |
+| `src/lens.rs` | targeted prompts, leader-key/quick-key state machine, screen-change hash |
+| `src/screenshare.rs` | macOS Screen Recording permission check (no-ops elsewhere) |
 | `src/main.rs` | CLI + pipeline orchestration |
 
 ## TTS engines (auto-detected, first available)
@@ -101,15 +207,21 @@ emitted — never a silent failure.
   backend via `xcb` (feature `capture-x11`). Enable `--features capture` on
   Linux only if the pipewire dev packages are installed.
 - `global-hotkey` is feature-gated as `hotkey` (in the default set).
+- `core-graphics = "0.25"` is a **macOS-only** dependency
+  (`[target.'cfg(target_os = "macos")'.dependencies]`) used for
+  `ScreenCaptureAccess::preflight()/request()`; the Linux build does not
+  compile it.
 - `eframe`/`egui` are feature-gated as `gui` (in the default set). Linux builds
   link against X11/Wayland dev headers; macOS/Windows need no extra system libs.
 
 ## Testing without a display
 
 ```sh
-cargo build --release
+cargo build --release                        # Linux
+cargo build --release --features capture     # macOS / Windows
 ./target/release/local-screen-reader --once --mock --verbose
 ./target/release/local-screen-reader --once --image /tmp/test.png --verbose
+./target/release/local-screen-reader --live 5 --verbose   # headless live reading
 ```
 
 ## Testing under a hard memory cap (macOS)

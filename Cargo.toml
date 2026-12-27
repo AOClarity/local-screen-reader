@@ -50,6 +50,12 @@ eframe = { version = "0.38", default-features = false, features = [
 # egui is re-exported by eframe, but we also use it directly in src/gui.rs.
 egui = { version = "0.38", default-features = false, optional = true }
 
+# macOS only: ScreenCaptureAccess preflight()/request() for the Screen
+# Recording permission check (src/screenshare.rs). Target-gated so the Linux
+# build pulls in nothing extra.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+
 [features]
 # Default = direct X11 capture (xcb) + global hotkey. Cargo features cannot
 # branch on the target OS, so `capture` (the xcap backend) is opt-in; on

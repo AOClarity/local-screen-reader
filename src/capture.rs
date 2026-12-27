@@ -6,9 +6,16 @@
 //!     pipewire dev headers that xcap's Linux backend requires
 //!
 //! Every path degrades gracefully: no display → clear error, never a panic.
+//!
+//! On macOS the Screen Recording permission is checked *before* capturing
+//! (see [`crate::screenshare`]): if it is missing we trigger the system prompt
+//! and return an error carrying the exact guidance for the user, instead of a
+//! generic "capture failed".
 
 use anyhow::{Context, Result};
 use std::path::Path;
+
+use crate::screenshare;
 
 /// Capture the primary monitor and return PNG-encoded bytes.
 ///
@@ -17,12 +24,43 @@ use std::path::Path;
 ///   - `capture-x11` feature (xcb): Linux default, no extra system libraries
 #[cfg(feature = "capture")]
 pub fn capture_primary_screen_png() -> Result<Vec<u8>> {
-    xcap_capture_png()
+    ensure_screen_recording()?;
+    let result = xcap_capture_png();
+    with_permission_guidance(result)
 }
 
 #[cfg(all(not(feature = "capture"), feature = "capture-x11", target_os = "linux"))]
 pub fn capture_primary_screen_png() -> Result<Vec<u8>> {
-    x11_capture_png()
+    ensure_screen_recording()?;
+    let result = x11_capture_png();
+    with_permission_guidance(result)
+}
+
+/// Before capturing: on macOS, check Screen Recording access and trigger the
+/// system prompt when it is missing. No-op on every other platform (and when
+/// no capture backend is compiled in).
+#[allow(dead_code)]
+fn ensure_screen_recording() -> Result<()> {
+    match screenshare::check() {
+        screenshare::ScreenRecording::Needed => {
+            // The system prompt was triggered by `check()`; guide the user.
+            anyhow::bail!("{}", screenshare::PERMISSION_MESSAGE);
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Turn a capture error caused by a missing macOS permission into the
+/// actionable guidance message instead of a generic "capture failed".
+#[allow(dead_code)]
+fn with_permission_guidance<T>(result: Result<T>) -> Result<T> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => match screenshare::permission_hint(&e) {
+            Some(hint) => Err(e.context(hint.to_string())),
+            None => Err(e),
+        },
+    }
 }
 
 #[cfg(not(any(
