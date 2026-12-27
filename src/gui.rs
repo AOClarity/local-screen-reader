@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::accessibility;
+use crate::ax_tree;
 use crate::capture;
 use crate::config::Config;
 use crate::globalkeys;
@@ -405,9 +406,10 @@ impl App {
                             let text = lens_text(&lens, &rec);
                             let _ = tx.send(WorkerMsg::Description(text.clone()));
                             let _ = tx.send(WorkerMsg::Status(format!(
-                                "{}: from cache (kind: {})",
+                                "{}: from cache (kind: {}, source: {})",
                                 lens.name(),
-                                if rec.kind.is_empty() { "—" } else { &rec.kind }
+                                if rec.kind.is_empty() { "—" } else { &rec.kind },
+                                rec.source.label()
                             )));
                             if speak && !text.is_empty() {
                                 let outcome = speak_with_slot(&text, verbose, &child_slot);
@@ -683,6 +685,62 @@ fn observer_loop(
 
         let _ = tx.send(WorkerMsg::Status("reading screen…".to_string()));
 
+        // --- Native accessibility tree first ---------------------------
+        // The AX walk is milliseconds and exact, so it answers before the
+        // model is ever asked. Only when it has nothing usable (no permission,
+        // no focused window, nothing labelled) do we spend a VLM call, and
+        // when it is only partial the VLM just fills the gaps.
+        let ax = ax_tree::read_frontmost();
+        let plan = ax_tree::plan_from_ax(ax.as_ref(), ax_tree::screen_has_content);
+
+        let (screen, source) = match &plan {
+            Some(p) if !p.needs_vlm => {
+                // The tree answered on its own: no model call at all.
+                if verbose {
+                    eprintln!(
+                        "[verbose] observer: native AX screen, {} nodes, source={}",
+                        ax.as_ref().map(|a| a.node_count).unwrap_or(0),
+                        p.source.label()
+                    );
+                }
+                (p.screen.clone(), p.source)
+            }
+            // No usable AX screen: the VLM-only path, exactly as before.
+            None => {
+                let s = match vlm::describe_screen_structured(&cfg, &png, verbose) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::Status(format!("describing failed: {e:#}")));
+                        ctx.request_repaint();
+                        std::thread::sleep(OBSERVER_POLL);
+                        continue;
+                    }
+                };
+                (s, ax_tree::ScreenSource::Vlm)
+            }
+            // Partial AX: ask the VLM but merge — AX wins where it answered,
+            // the model only supplies the fields AX left empty.
+            Some(p) => {
+                let vlm_screen = match vlm::describe_screen_structured(&cfg, &png, verbose) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::Status(format!("describing failed: {e:#}")));
+                        ctx.request_repaint();
+                        std::thread::sleep(OBSERVER_POLL);
+                        continue;
+                    }
+                };
+                let m = ax_tree::merge_screens(Some(&p.screen), &vlm_screen);
+                if verbose {
+                    eprintln!(
+                        "[verbose] observer: merged AX + VLM screen, source={}",
+                        m.source.label()
+                    );
+                }
+                (m.screen, m.source)
+            }
+        };
+
         // System One: classify the screen (best-effort, off the critical path).
         let (kind, kind_conf) = if cfg.decision_enabled {
             match systemone::classify_screen(&cfg.decision_url, &png, cfg.decision_timeout_secs) {
@@ -691,17 +749,6 @@ fn observer_loop(
             }
         } else {
             (String::new(), 0.0)
-        };
-
-        // Structured VLM: one call answers every lens.
-        let screen = match vlm::describe_screen_structured(&cfg, &png, verbose) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = tx.send(WorkerMsg::Status(format!("describing failed: {e:#}")));
-                ctx.request_repaint();
-                std::thread::sleep(OBSERVER_POLL);
-                continue;
-            }
         };
 
         // System One: verify the description (best-effort).
@@ -740,6 +787,7 @@ fn observer_loop(
                 kind_conf,
                 accurate,
                 accurate_prob,
+                source,
             });
         }
 
@@ -760,8 +808,9 @@ fn observer_loop(
         } else {
             let _ = tx.send(WorkerMsg::Done {
                 status: format!(
-                    "screen read (kind: {})",
-                    if kind.is_empty() { "—".to_string() } else { kind.clone() }
+                    "screen read (kind: {}, source: {})",
+                    if kind.is_empty() { "—".to_string() } else { kind.clone() },
+                    source.label()
                 ),
                 warning: None,
             });
@@ -1082,9 +1131,12 @@ impl eframe::App for App {
         if self.drain_messages(ctx) {
             ctx.request_repaint();
         }
-        if self.busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        }
+        // Keep a light timer alive unconditionally: request_repaint() from the
+        // observer thread does not reliably wake the macOS event loop while the
+        // window is in the background (App Nap), so cache/status updates would
+        // sit unseen until the user clicks the window. A 200 ms repaint timer
+        // avoids that without busy-waiting.
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
         // If the global listener thread exited (its backend died), report it
         // once and keep going with in-window keys.
         if let Some(listener) = &self.global_keys {
@@ -1226,22 +1278,7 @@ impl eframe::App for App {
                     };
                 }
                 let cache_line = match self.cache.lock() {
-                    Ok(c) => match c.latest() {
-                        Some(r) => {
-                            let verdict = match r.accurate {
-                                Some(true) => format!("verified ({:.0}%)", r.accurate_prob * 100.0),
-                                Some(false) => format!("unverified ({:.0}%)", r.accurate_prob * 100.0),
-                                None => "unchecked".to_string(),
-                            };
-                            format!(
-                                "cache: {} screens · kind: {} · {}",
-                                c.len(),
-                                if r.kind.is_empty() { "—" } else { r.kind.as_str() },
-                                verdict
-                            )
-                        }
-                        None => "cache: 0 screens".to_string(),
-                    },
+                    Ok(c) => c.cache_line(),
                     Err(_) => "cache: locked".to_string(),
                 };
                 ui.label(RichText::new(cache_line).weak());

@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 
+use crate::ax_tree::ScreenSource;
 use crate::lens::{screen_changed, CHANGE_TOLERANCE};
 
 /// How many described screens are kept (a small ring, newest last).
@@ -45,6 +46,41 @@ pub struct ScreenRecord {
     /// description was judged accurate.
     pub accurate: Option<bool>,
     pub accurate_prob: f64,
+    /// Where the screen came from: the native OS accessibility tree, the VLM,
+    /// or both (see `crate::ax_tree::ScreenSource`). The UI cache line shows
+    /// it as `native` / `vlm` / `native+vlm`.
+    pub source: ScreenSource,
+}
+
+/// The one-line cache diagnostic shown in the UI:
+/// `cache: N screens · kind: browser · native · verified (98%)`.
+///
+/// Pure (record + cache length), so it is unit-testable without a GUI.
+#[allow(dead_code)] // used by ScreenCache::cache_line in the GUI, unit-tested here
+pub fn cache_line(len: usize, r: &ScreenRecord) -> String {
+    let kind = if r.kind.is_empty() { "—" } else { r.kind.as_str() };
+    let verdict = match r.accurate {
+        Some(true) => format!("verified ({:.0}%)", r.accurate_prob * 100.0),
+        Some(false) => format!("unverified ({:.0}%)", r.accurate_prob * 100.0),
+        None => "unchecked".to_string(),
+    };
+    format!(
+        "cache: {} screens · kind: {} · {} · {}",
+        len,
+        kind,
+        r.source.label(),
+        verdict
+    )
+}
+
+impl ScreenCache {
+    /// The UI cache line for the newest record, or `cache: 0 screens`.
+    pub fn cache_line(&self) -> String {
+        match self.latest() {
+            Some(r) => cache_line(self.len(), r),
+            None => "cache: 0 screens".to_string(),
+        }
+    }
 }
 
 /// Ring of the last [`CACHE_CAPACITY`] screens, newest last.
@@ -178,5 +214,61 @@ mod tests {
     #[test]
     fn best_for_empty_cache_is_none() {
         assert!(ScreenCache::new().best_for(42).is_none());
+    }
+
+    #[test]
+    fn cache_line_shows_the_source_label() {
+        let mut c = ScreenCache::new();
+        assert_eq!(c.cache_line(), "cache: 0 screens");
+
+        c.insert(ScreenRecord {
+            hash: 1,
+            at_secs: 1,
+            title: "Inbox".into(),
+            summary: "An inbox.".into(),
+            kind: "browser".into(),
+            accurate: Some(true),
+            accurate_prob: 0.98,
+            source: ScreenSource::Native,
+            ..Default::default()
+        });
+        assert_eq!(
+            c.cache_line(),
+            "cache: 1 screens · kind: browser · native · verified (98%)"
+        );
+
+        c.insert(ScreenRecord {
+            hash: 2,
+            at_secs: 2,
+            summary: "An inbox.".into(),
+            source: ScreenSource::Vlm,
+            ..Default::default()
+        });
+        assert_eq!(
+            c.cache_line(),
+            "cache: 2 screens · kind: — · vlm · unchecked"
+        );
+
+        c.insert(ScreenRecord {
+            hash: 3,
+            at_secs: 3,
+            summary: "An inbox.".into(),
+            kind: "form".into(),
+            accurate: Some(false),
+            accurate_prob: 0.4,
+            source: ScreenSource::Merged,
+            ..Default::default()
+        });
+        assert_eq!(
+            c.cache_line(),
+            "cache: 3 screens · kind: form · native+vlm · unverified (40%)"
+        );
+    }
+
+    #[test]
+    fn cache_line_defaults_to_the_merged_label() {
+        let r = rec(9, "anything");
+        // `ScreenRecord::default()`'s source is Merged (the default derive).
+        assert!(cache_line(1, &r).contains("native+vlm"));
     }
 }

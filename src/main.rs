@@ -2,6 +2,7 @@
 //! low-vision users. Native Rust, no webview, minimal RAM footprint.
 
 mod accessibility;
+mod ax_tree;
 mod capture;
 mod config;
 mod daemon;
@@ -58,6 +59,12 @@ struct Cli {
     /// Print the effective configuration and exit.
     #[arg(long)]
     list_config: bool,
+
+    /// Dump the native accessibility tree (macOS AXUIElement) of the
+    /// frontmost window as JSON and exit. This is the screen-reader path that
+    /// runs before any model call.
+    #[arg(long)]
+    ax: bool,
 
     /// Path to config TOML (default: ~/.config/local-screen-reader/config.toml).
     #[arg(long, value_name = "PATH")]
@@ -139,7 +146,12 @@ fn real_main() -> Result<()> {
         println!("# screen recording permission: {}", screenshare::status_summary());
         println!("# global keybinds: {}", globalkeys::status_summary());
         println!("# accessibility permission: {}", accessibility::status_summary());
+        println!("# native accessibility tree: {}", ax_tree::status_summary());
         return Ok(());
+    }
+
+    if cli.ax {
+        return print_ax_screen(cli.verbose);
     }
 
     if let Some(secs) = cli.live {
@@ -160,7 +172,12 @@ fn real_main() -> Result<()> {
     // Explicit --gui, or no action flag at all: open the desktop window.
     #[cfg(feature = "gui")]
     {
-        let cli_action = cli.once || cli.image.is_some() || cli.mock || cli.daemon || cli.live.is_some();
+        let cli_action = cli.once
+            || cli.image.is_some()
+            || cli.mock
+            || cli.daemon
+            || cli.live.is_some()
+            || cli.ax;
         if cli.gui || !cli_action {
             return gui::run_gui(cfg, cli.verbose)
                 .map_err(|e| anyhow::anyhow!("launching the desktop GUI: {e}"));
@@ -172,6 +189,57 @@ fn real_main() -> Result<()> {
     let mut cmd = Cli::command();
     cmd.print_help().ok();
     println!();
+    Ok(())
+}
+
+/// `--ax`: print the native accessibility tree of the frontmost window as
+/// JSON and exit. Proves the AX path works without the GUI (and off macOS it
+/// simply reports that AX is unavailable and exits 0).
+fn print_ax_screen(verbose: bool) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct AxDump<'a> {
+        available: bool,
+        source: &'a str,
+        node_count: usize,
+        at_secs: u64,
+        screen: Option<serde_json::Value>,
+        note: String,
+    }
+
+    let ax = ax_tree::read_frontmost();
+    let dump = match &ax {
+        Some(a) => AxDump {
+            available: true,
+            source: ax_tree::ScreenSource::Native.label(),
+            node_count: a.node_count,
+            at_secs: a.at_secs,
+            screen: Some(serde_json::json!({
+                "title": a.screen.title,
+                "summary": a.screen.summary,
+                "headings": a.screen.headings,
+                "links": a.screen.links,
+                "buttons": a.screen.buttons,
+                "fields": a.screen.fields,
+                "tables": a.screen.tables,
+                "has_content": a.has_content(),
+                "labelled": a.labelled_count(),
+            })),
+            note: String::new(),
+        },
+        None => AxDump {
+            available: false,
+            source: "none",
+            node_count: 0,
+            at_secs: 0,
+            screen: None,
+            note: ax_tree::status_summary(),
+        },
+    };
+
+    if verbose {
+        eprintln!("[verbose] ax: {}", ax_tree::status_summary());
+    }
+    println!("{}", serde_json::to_string_pretty(&dump)?);
     Ok(())
 }
 
