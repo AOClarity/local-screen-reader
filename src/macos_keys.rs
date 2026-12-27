@@ -138,8 +138,8 @@ pub fn keycode_to_event_with(code: i64, mods: Mods) -> Option<KeyEvent> {
 }
 
 /// Map a macOS physical keycode onto the state machine's [`KeyEvent`] with no
-/// modifiers held.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// modifiers held. Test-only convenience wrapper over [`keycode_to_event_with`].
+#[cfg(test)]
 pub fn keycode_to_event(code: i64) -> Option<KeyEvent> {
     keycode_to_event_with(code, Mods::NONE)
 }
@@ -296,15 +296,10 @@ mod tap {
     const K_CG_EVENT_FIELD_FLAGS_CHANGED: u32 = 12;
     // Modifier flag bit for Caps Lock in the flags field (NX_DEVICELCTLKEYMASK).
     const CAPS_LOCK_FLAG: i64 = 0x10;
-    // CGEventFlags (the modifier bits carried on every key event).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const FLAG_SHIFT: i64 = 0x0002_0000; // kCGEventFlagMaskShift
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const FLAG_CONTROL: i64 = 0x0004_0000; // kCGEventFlagMaskControl
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const FLAG_ALTERNATE: i64 = 0x0008_0000; // kCGEventFlagMaskAlternate (Option)
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const FLAG_COMMAND: i64 = 0x0010_0000; // kCGEventFlagMaskCommand
+    // CGEventFlags (the modifier bits carried on every key event): reuse the
+    // FLAG_SHIFT/CONTROL/ALTERNATE constants from the parent module via
+    // `use super::*` rather than re-declaring (which shadowed them and left a
+    // dead FLAG_COMMAND).
     // CGEventTapOptions: listen-only (we never consume or modify the event).
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 0x1;
     // CGEventTapLocation: kCGSessionEventTap.

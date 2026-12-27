@@ -356,7 +356,7 @@ mod mac {
             alloc: *const c_void,
             cstr: *const std::os::raw::c_char,
             encoding: u32,
-        ) -> *mut c_void;
+        ) -> *const c_void;
         fn CFStringGetLength(s: *const c_void) -> isize;
         fn CFStringGetCharacters(s: *const c_void, range: CFRange, buf: *mut u16);
         fn CFArrayGetCount(arr: *const c_void) -> isize;
