@@ -1,9 +1,11 @@
 //! local-screen-reader — a local, BYO-model screen reader for blind and
 //! low-vision users. Native Rust, no webview, minimal RAM footprint.
 
+mod accessibility;
 mod capture;
 mod config;
 mod daemon;
+mod globalkeys;
 #[cfg(feature = "gui")]
 mod gui;
 mod lens;
@@ -130,6 +132,8 @@ fn real_main() -> Result<()> {
         println!("# tts engine: {}", tts::engine_summary());
         println!("# capture backend: {}", capture_backend());
         println!("# screen recording permission: {}", screenshare::status_summary());
+        println!("# global keybinds: {}", globalkeys::status_summary());
+        println!("# accessibility permission: {}", accessibility::status_summary());
         return Ok(());
     }
 

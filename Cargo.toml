@@ -49,6 +49,11 @@ eframe = { version = "0.38", default-features = false, features = [
 ], optional = true }
 # egui is re-exported by eframe, but we also use it directly in src/gui.rs.
 egui = { version = "0.38", default-features = false, optional = true }
+# Global keyboard listener for the JAWS/NVDA leader key, behind the
+# `global-keys` feature. On Linux rdev talks to X11 (x11rb/xlib, no wayland, no
+# extra system libs); macOS/Windows need nothing extra. Without the feature the
+# listener is compiled out and only in-window egui keys are handled.
+rdev = { version = "0.5", optional = true }
 
 # macOS only: ScreenCaptureAccess preflight()/request() for the Screen
 # Recording permission check (src/screenshare.rs). Target-gated so the Linux
@@ -71,6 +76,10 @@ capture-x11 = ["dep:xcb"]
 hotkey = ["dep:global-hotkey"]
 # `gui` = the egui/eframe desktop window (in the default set).
 gui = ["dep:eframe", "dep:egui"]
+# `global-keys` = system-wide keyboard listener (rdev) so the leader key works
+# while ANY other app is frontmost. On macOS this needs the Accessibility
+# permission (see src/accessibility.rs); on Linux it needs an X11 display.
+global-keys = ["dep:rdev", "gui"]
 
 [profile.release]
 opt-level = "z"

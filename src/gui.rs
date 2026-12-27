@@ -15,6 +15,10 @@
 //!     (cheap 64-bit difference hash).
 //!   * **macOS Screen Recording permission** banner with a button that opens
 //!     the right System Settings pane.
+//!   * **Global keybinds** (feature `global-keys`): the same leader/quick-key
+//!     state machine also runs off a system-wide `rdev` keyboard listener, so
+//!     the shortcuts work while another app is frontmost. On macOS that needs
+//!     the **Accessibility** permission — its own banner.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +26,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::accessibility;
 use crate::capture;
 use crate::config::Config;
+use crate::globalkeys;
 use crate::lens::{self, KeyAction, KeyEvent, LeaderKey, Lens};
 use crate::screenshare;
 use crate::tts;
@@ -88,6 +94,12 @@ enum WorkerMsg {
     Done { status: String, warning: Option<String> },
     /// The screen could not be read because macOS Screen Recording is missing.
     PermissionNeeded(String),
+    /// A key press from the system-wide listener (feature `global-keys`).
+    GlobalKey(KeyEvent),
+    /// The global listener stopped/failed (no X display, macOS Accessibility
+    /// missing, ...). The app keeps running on in-window keys.
+    #[cfg_attr(not(feature = "global-keys"), allow(dead_code))]
+    GlobalListener(globalkeys::ListenFailure),
 }
 
 /// A toggleable background loop (live reading) with a stop flag.
@@ -120,9 +132,15 @@ struct App {
     /// Set when macOS Screen Recording is missing; drives the banner.
     permission_needed: bool,
     permission_msg: String,
+    /// Set when macOS Accessibility is missing (global keybinds); second banner.
+    accessibility_needed: bool,
     /// Label of the last keyboard action that ran (shown in the status area).
     last_action: String,
     request_quit: bool,
+
+    /// System-wide key listener (feature `global-keys`). `None` when the
+    /// feature is compiled out or the listener failed to start.
+    global_keys: Option<globalkeys::Listener>,
 
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -135,6 +153,17 @@ impl App {
     fn new(cfg: Config, verbose: bool) -> Self {
         let (tx, rx) = channel();
         let needs_permission = screenshare::needs_permission();
+        #[cfg(feature = "global-keys")]
+        let needs_accessibility = accessibility::needs_permission();
+        #[cfg(not(feature = "global-keys"))]
+        let needs_accessibility = false;
+        let status = if needs_permission {
+            screenshare::PERMISSION_MESSAGE.to_string()
+        } else if needs_accessibility {
+            accessibility::PERMISSION_MESSAGE.to_string()
+        } else {
+            "ready".to_string()
+        };
         App {
             base_url: cfg.base_url.clone(),
             model: cfg.model.clone(),
@@ -142,11 +171,7 @@ impl App {
             image_path: String::new(),
             cfg,
             verbose,
-            status: if needs_permission {
-                screenshare::PERMISSION_MESSAGE.to_string()
-            } else {
-                "ready".to_string()
-            },
+            status,
             description: String::new(),
             busy: false,
             keys: LeaderKey::new(),
@@ -158,11 +183,66 @@ impl App {
             },
             permission_needed: needs_permission,
             permission_msg: screenshare::PERMISSION_MESSAGE.to_string(),
+            accessibility_needed: needs_accessibility,
             last_action: String::new(),
             request_quit: false,
+            global_keys: None,
             tx,
             rx,
             speak_child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Start the system-wide keyboard listener (feature `global-keys`).
+    ///
+    /// Every key press it sees is sent to the UI thread as
+    /// `WorkerMsg::GlobalKey` and fed through the same `LeaderKey` state
+    /// machine as the in-window egui keys. Failures (no X display, macOS
+    /// Accessibility missing) are logged and reported once — the app keeps
+    /// working with in-window keys only.
+    #[cfg_attr(not(feature = "global-keys"), allow(unused_variables))]
+    fn start_global_keys(&mut self) {
+        let tx = self.tx.clone();
+        let verbose = self.verbose;
+        let err_tx = self.tx.clone();
+        let listener = globalkeys::spawn(
+            move |key| {
+                let _ = tx.send(WorkerMsg::GlobalKey(key));
+            },
+            move |failure| {
+                eprintln!("warning: {}", failure.describe());
+                if verbose {
+                    eprintln!("[verbose] global keys: {failure:?}");
+                }
+                // Let the UI thread decide how to surface it (Accessibility
+                // banner vs. a status line).
+                #[cfg(feature = "global-keys")]
+                let _ = err_tx.send(WorkerMsg::GlobalListener(failure));
+                #[cfg(not(feature = "global-keys"))]
+                let _ = &err_tx;
+            },
+        );
+        match listener {
+            Some(l) => {
+                if verbose {
+                    eprintln!("[verbose] global keys: listener thread started");
+                }
+                self.global_keys = Some(l);
+            }
+            None => {
+                // Only reachable when the feature is on and the thread could
+                // not spawn; the error was already reported through on_error.
+                if self.verbose {
+                    eprintln!("[verbose] global keys: listener unavailable");
+                }
+            }
+        }
+    }
+
+    /// Stop the global listener (called when the app quits).
+    fn stop_global_keys(&mut self) {
+        if let Some(listener) = self.global_keys.take() {
+            listener.stop();
         }
     }
 
@@ -394,7 +474,7 @@ impl App {
     }
 
     /// Poll the worker channel and fold messages into UI state.
-    fn drain_messages(&mut self) -> bool {
+    fn drain_messages(&mut self, ctx: &Context) -> bool {
         let mut any = false;
         while let Ok(msg) = self.rx.try_recv() {
             any = true;
@@ -404,6 +484,25 @@ impl App {
                 WorkerMsg::PermissionNeeded(m) => {
                     self.permission_needed = true;
                     self.permission_msg = m;
+                }
+                WorkerMsg::GlobalKey(ev) => {
+                    // System-wide key: feed the SAME leader state machine as
+                    // the in-window egui keys.
+                    self.feed_key_event(ev, ctx);
+                }
+                // Only ever sent when `global-keys` is compiled in; the arm is
+                // always present so the match stays exhaustive.
+                WorkerMsg::GlobalListener(failure) => {
+                    eprintln!("warning: {}", failure.describe());
+                    if failure.looks_like_permission() {
+                        self.accessibility_needed = true;
+                        self.status = accessibility::PERMISSION_MESSAGE.to_string();
+                    } else {
+                        self.status = format!(
+                            "{} (global shortcuts off; in-window keys still work)",
+                            failure.describe()
+                        );
+                    }
                 }
                 WorkerMsg::Done { status, warning } => {
                     self.status = match warning {
@@ -417,9 +516,74 @@ impl App {
         any
     }
 
-    /// Feed this frame's key events through the leader-key state machine.
-    /// Skipped entirely while a text field has focus, so typing in the Base
-    /// URL / Model / Image fields is never hijacked.
+    /// Feed one key through the leader-key state machine and act on the result.
+    ///
+    /// This is the single dispatch point for BOTH key paths: the global
+    /// listener (`WorkerMsg::GlobalKey`) and the in-window egui keys
+    /// (`handle_keys`). Behaviour is therefore identical whether the app window
+    /// has focus or another app is frontmost.
+    fn feed_key_event(&mut self, ev: KeyEvent, ctx: &Context) {
+        // One tick order for the whole batch of keys pressed this frame.
+        let action = self.keys.feed(ev, Instant::now());
+        match action {
+            KeyAction::LeaderArmed => {
+                self.status = "leader armed (Insert/Caps Lock) — press a command key".into();
+                self.last_action = "leader".to_string();
+            }
+            KeyAction::Read(lens) => {
+                let chord = match lens {
+                    Lens::SayAll => "Insert/Caps + Down",
+                    Lens::WindowTitle => "Insert/Caps + T",
+                    Lens::Elements => "Insert/Caps + F7",
+                    Lens::ReadWindow => "Insert/Caps + B",
+                    Lens::Headings => "quick key H",
+                    Lens::Links => "quick key K",
+                    Lens::Buttons => "quick key B",
+                    Lens::Fields => "quick key F",
+                    Lens::Tables => "quick key T",
+                };
+                self.last_action = format!("{} — {chord}", lens.name());
+                self.start(Job::Lens(lens), ctx);
+            }
+            KeyAction::ToggleSpeech => {
+                self.speech_on = !self.speech_on;
+                self.last_action = "toggle speech".to_string();
+                self.status = if self.speech_on {
+                    "speech on".to_string()
+                } else {
+                    "speech off (descriptions still update)".to_string()
+                };
+            }
+            KeyAction::Quit => {
+                self.request_quit = true;
+            }
+            KeyAction::ToggleQuickKeys => {
+                let on = !self.keys.quick_keys();
+                self.keys.set_quick_keys(on);
+                self.last_action = "toggle quick-key mode".to_string();
+                self.status = if on {
+                    "quick keys on: H headings · K links · B buttons · F form fields · \
+                     T tables · Escape to exit"
+                        .to_string()
+                } else {
+                    "quick keys off".to_string()
+                };
+            }
+            KeyAction::QuickKeysOff => {
+                self.last_action = "leave quick-key mode".to_string();
+                self.status = "quick keys off".to_string();
+            }
+            KeyAction::None => {}
+        }
+    }
+
+    /// Feed this frame's in-window egui key events through the leader-key
+    /// state machine. Skipped entirely while a text field has focus, so typing
+    /// in the Base URL / Model / Image fields is never hijacked.
+    ///
+    /// These are the keys the app window itself received (focus case); global
+    /// keys arrive as `WorkerMsg::GlobalKey` from the listener thread and go
+    /// through the same `feed_key_event`.
     fn handle_keys(&mut self, ctx: &Context) {
         if ctx.text_edit_focused() {
             self.keys.reset();
@@ -446,65 +610,13 @@ impl App {
             return;
         }
 
-        // One tick order for the whole batch of keys pressed this frame.
-        let now = Instant::now();
+        let ctx = ctx.clone();
         for key in pressed {
             // Keys the shortcuts don't use still disarm a pending leader.
             let ev = key_to_event(key).unwrap_or(KeyEvent::Other);
-            let action = self.keys.feed(ev, now);
-            match action {
-                KeyAction::LeaderArmed => {
-                    self.status = "leader armed (Insert/Caps Lock) — press a command key".into();
-                    self.last_action = "leader".to_string();
-                }
-                KeyAction::Read(lens) => {
-                    let chord = match lens {
-                        Lens::SayAll => "Insert/Caps + Down",
-                        Lens::WindowTitle => "Insert/Caps + T",
-                        Lens::Elements => "Insert/Caps + F7",
-                        Lens::ReadWindow => "Insert/Caps + B",
-                        Lens::Headings => "quick key H",
-                        Lens::Links => "quick key K",
-                        Lens::Buttons => "quick key B",
-                        Lens::Fields => "quick key F",
-                        Lens::Tables => "quick key T",
-                    };
-                    self.last_action = format!("{} — {chord}", lens.name());
-                    self.start(Job::Lens(lens), ctx);
-                }
-                KeyAction::ToggleSpeech => {
-                    self.speech_on = !self.speech_on;
-                    self.last_action = "toggle speech".to_string();
-                    self.status = if self.speech_on {
-                        "speech on".to_string()
-                    } else {
-                        "speech off (descriptions still update)".to_string()
-                    };
-                }
-                KeyAction::Quit => {
-                    self.request_quit = true;
-                }
-                KeyAction::ToggleQuickKeys => {
-                    let on = !self.keys.quick_keys();
-                    self.keys.set_quick_keys(on);
-                    self.last_action = "toggle quick-key mode".to_string();
-                    self.status = if on {
-                        "quick keys on: H headings · K links · B buttons · F form fields · \
-                         T tables · Escape to exit"
-                            .to_string()
-                    } else {
-                        "quick keys off".to_string()
-                    };
-                }
-                KeyAction::QuickKeysOff => {
-                    self.last_action = "leave quick-key mode".to_string();
-                    self.status = "quick keys off".to_string();
-                }
-                KeyAction::None => {}
-            }
+            self.feed_key_event(ev, &ctx);
         }
     }
-
 }
 
 /// Map an egui key to the key events the leader state machine understands.
@@ -774,18 +886,40 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
 impl eframe::App for App {
     /// Called before each `ui` pass (also while the window is hidden).
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // Fold in any worker results; repaint again if something changed.
-        if self.drain_messages() {
+        // Fold in any worker results (and global key presses); repaint again if
+        // something changed.
+        if self.drain_messages(ctx) {
             ctx.request_repaint();
         }
         if self.busy || self.live.running {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // If the global listener thread exited (its backend died), report it
+        // once and keep going with in-window keys.
+        if let Some(listener) = &self.global_keys {
+            if listener.is_stopped() {
+                self.global_keys = None;
+                if self.verbose {
+                    eprintln!("[verbose] global keys: listener thread exited");
+                }
+            }
+        }
         if self.request_quit {
             // Leader+F4: close the window (egui has no process-exit API).
+            self.stop_global_keys();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             self.request_quit = false;
         }
+    }
+
+    /// Called when the window is closed / the app exits: stop the background
+    /// threads (throwing the `Context` away also makes `request_repaint` from
+    /// the worker threads a no-op, so the listener thread cannot keep the
+    /// event loop alive).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_global_keys();
+        self.live.stop.store(true, Ordering::SeqCst);
+        self.live.running = false;
     }
 
     /// Called each time the UI needs repainting.
@@ -957,6 +1091,57 @@ impl eframe::App for App {
             });
         }
 
+        // macOS Accessibility permission banner (global keybinds).
+        if self.accessibility_needed {
+            Panel::top("lsr_accessibility").show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("⚠ {}", accessibility::PERMISSION_MESSAGE))
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 140, 60)),
+                );
+                ui.label(
+                    RichText::new(
+                        "Global shortcuts (leader key) need Accessibility. In-window shortcuts \
+                         still work without it.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Open Accessibility Settings…").clicked() {
+                        if let Err(e) = accessibility::open_settings_pane() {
+                            self.status = format!("could not open System Settings: {e:#}");
+                        }
+                    }
+                    if ui.button("Request permission").clicked() {
+                        accessibility::request();
+                        if accessibility::is_granted() {
+                            self.accessibility_needed = false;
+                            self.status = "accessibility permission granted".to_string();
+                        } else {
+                            self.status = accessibility::PERMISSION_MESSAGE.to_string();
+                        }
+                    }
+                    if ui.button("Re-check permission").clicked() {
+                        if accessibility::is_granted() {
+                            self.accessibility_needed = false;
+                            self.status = "accessibility permission granted".to_string();
+                        } else {
+                            self.status = accessibility::PERMISSION_MESSAGE.to_string();
+                        }
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Then restart local-screen-reader after granting access.",
+                        )
+                        .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+            });
+        }
+
         // Collapsible keyboard-shortcut reference.
         Panel::top("lsr_shortcuts").show(ui, |ui| {
             CollapsingHeader::new("Keyboard shortcuts")
@@ -981,6 +1166,18 @@ impl eframe::App for App {
                         .small()
                         .weak(),
                     );
+                    if globalkeys::compiled_in() {
+                        ui.label(
+                            RichText::new(
+                                "Shortcuts are GLOBAL: they work while any other app is \
+                                 frontmost. On macOS the Insert key is the Help/Insert keycode \
+                                 (external keyboards only) — Caps Lock works everywhere, and \
+                                 needs the Accessibility permission.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    }
                 });
             ui.add_space(2.0);
         });
@@ -1018,7 +1215,13 @@ pub fn run_gui(cfg: Config, verbose: bool) -> eframe::Result<()> {
         "Local Screen Reader",
         options,
         // eframe 0.38's `AppCreator` returns `Result<Box<dyn App>, Box<dyn Error + Send + Sync>>`.
-        Box::new(move |_cc| Ok(Box::new(App::new(cfg, verbose)) as Box<dyn eframe::App>)),
+        Box::new(move |_cc| {
+            // Start the system-wide keyboard listener before the first frame,
+            // so the leader key works from the moment the window appears.
+            let mut app = App::new(cfg, verbose);
+            app.start_global_keys();
+            Ok(Box::new(app) as Box<dyn eframe::App>)
+        }),
     )
 }
 
