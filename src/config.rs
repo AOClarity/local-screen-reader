@@ -47,10 +47,22 @@ pub struct Config {
     /// this; other local servers ignore it. Set false if a server rejects it.
     #[serde(default = "default_disable_thinking")]
     pub disable_thinking: bool,
+    /// Wire protocol: `"openai"` (default, `/v1/chat/completions`, works with
+    /// llama.cpp / LM Studio / vLLM / MLX) or `"ollama"` (native `/api/chat`).
+    /// Ollama's OpenAI-compat layer *drops* the `think` flag, so a reasoning
+    /// model there burns its whole token budget on hidden thinking and returns
+    /// empty `content`; its native API honours `think: false`. Use `"ollama"`
+    /// when `base_url` points at an Ollama server and you want thinking off.
+    #[serde(default = "default_api")]
+    pub api: String,
 }
 
 fn default_disable_thinking() -> bool {
     true
+}
+
+fn default_api() -> String {
+    "openai".to_string()
 }
 
 fn default_decision_url() -> String {
@@ -95,6 +107,7 @@ impl Default for Config {
             decision_enabled: default_decision_enabled(),
             decision_timeout_secs: default_decision_timeout_secs(),
             disable_thinking: default_disable_thinking(),
+            api: default_api(),
         }
     }
 }
@@ -186,6 +199,12 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("LSR_API") {
+            let v = v.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                self.api = v;
+            }
+        }
     }
 
     /// Trailing slashes on base_url would produce `//chat/completions`.
@@ -206,7 +225,7 @@ impl Config {
             format!("\"<set: {} chars>\"", self.api_key.len())
         };
         format!(
-            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\ndisable_thinking = {}\n",
+            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\ndisable_thinking = {}\napi = \"{}\"\n",
             self.base_url,
             self.model,
             masked,
@@ -218,6 +237,7 @@ impl Config {
             self.decision_enabled,
             self.decision_timeout_secs,
             self.disable_thinking,
+            self.api,
         )
     }
 }
