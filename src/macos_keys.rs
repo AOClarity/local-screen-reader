@@ -288,12 +288,6 @@ mod tap {
 
     // --- CoreGraphics / CoreFoundation FFI ------------------------------------
 
-    type CGEventRef = *const c_void;
-    type CGEventTapProxy = *const c_void;
-    type CGEventTapRef = *const c_void;
-    type CGEventTapCallBack =
-        extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef;
-
     // CGEventType
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
