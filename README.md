@@ -79,3 +79,20 @@ cargo build --release
 ./target/release/local-screen-reader --once --mock --verbose
 ./target/release/local-screen-reader --once --image /tmp/test.png --verbose
 ```
+
+## Testing under a hard memory cap (macOS)
+
+macOS has no shell-settable kernel memory cap (`ulimit -v`/`-d` are rejected,
+and launchd `ResidentSetSize` is advisory), so `scripts/memcap.py` supervises
+the child's RSS and SIGKILLs the moment it exceeds the cap:
+
+```sh
+# cap at 128 MB; exits 137 if the cap fired
+python3 scripts/memcap.py 128 ./target/release/local-screen-reader \
+    --once --image /path/to/screenshot.png
+```
+
+It prints `PEAK_RSS_MB=... CAP_MB=... RESULT=ok|KILLED EXIT=...`. Verified on
+macOS: a 300 MB allocation probe under a 128 MB cap is killed (result
+`KILLED`), while the app completes a full describe-and-speak run at a peak RSS
+of ~11 MB (result `ok`).

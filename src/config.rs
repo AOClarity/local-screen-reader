@@ -17,8 +17,11 @@ pub struct Config {
     pub model: String,
     #[serde(default)]
     pub api_key: String,
+    #[serde(default = "default_prompt")]
     pub prompt: String,
+    #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     /// Optional hotkey string for --daemon mode, e.g. "CommandOrControl+Alt+D".
     #[serde(default = "default_hotkey")]
@@ -27,6 +30,18 @@ pub struct Config {
 
 fn default_hotkey() -> String {
     "CommandOrControl+Alt+D".to_string()
+}
+
+fn default_prompt() -> String {
+    DEFAULT_PROMPT.to_string()
+}
+
+fn default_max_tokens() -> u32 {
+    DEFAULT_MAX_TOKENS
+}
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
 }
 
 impl Default for Config {
