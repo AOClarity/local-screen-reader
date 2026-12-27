@@ -52,7 +52,7 @@ fn post_chat(cfg: &Config, png: &[u8], prompt: &str, verbose: bool) -> Result<St
         base64::engine::general_purpose::STANDARD.encode(png)
     );
 
-    let body = json!({
+    let mut body = json!({
         "model": cfg.model,
         "messages": [
             {
@@ -67,6 +67,13 @@ fn post_chat(cfg: &Config, png: &[u8], prompt: &str, verbose: bool) -> Result<St
         "temperature": 0.2,
         "stream": false
     });
+
+    // Reasoning models (qwen4:35b-a3b, qwen3, ...) spend the whole token budget
+    // on a hidden `reasoning` field and return empty `content` unless told not
+    // to think. Ollama honours `"think": false`; other local servers ignore it.
+    if cfg.disable_thinking {
+        body["think"] = json!(false);
+    }
 
     if verbose {
         eprintln!(

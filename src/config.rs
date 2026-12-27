@@ -8,7 +8,7 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 pub const DEFAULT_MODEL: &str = "gemma-3n";
 pub const DEFAULT_PROMPT: &str =
     "Describe the screen for a blind user. Read visible text and explain the layout.";
-pub const DEFAULT_MAX_TOKENS: u32 = 512;
+pub const DEFAULT_MAX_TOKENS: u32 = 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// Local System One decision model (d1-2B) used to classify the screen and
 /// verify the VLM description. Off the critical path: if it is unreachable
@@ -41,6 +41,16 @@ pub struct Config {
     /// Per-call timeout for System One (it answers in ~120 ms when up).
     #[serde(default = "default_decision_timeout_secs")]
     pub decision_timeout_secs: u64,
+    /// Send `"think": false` so reasoning models (qwen4:35b-a3b, qwen3, ...)
+    /// emit their answer directly instead of burning the whole token budget on
+    /// a hidden `reasoning` field and returning empty `content`. Ollama honours
+    /// this; other local servers ignore it. Set false if a server rejects it.
+    #[serde(default = "default_disable_thinking")]
+    pub disable_thinking: bool,
+}
+
+fn default_disable_thinking() -> bool {
+    true
 }
 
 fn default_decision_url() -> String {
@@ -84,6 +94,7 @@ impl Default for Config {
             decision_url: default_decision_url(),
             decision_enabled: default_decision_enabled(),
             decision_timeout_secs: default_decision_timeout_secs(),
+            disable_thinking: default_disable_thinking(),
         }
     }
 }
@@ -168,6 +179,13 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("LSR_DISABLE_THINKING") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => self.disable_thinking = true,
+                "0" | "false" | "off" | "no" => self.disable_thinking = false,
+                _ => {}
+            }
+        }
     }
 
     /// Trailing slashes on base_url would produce `//chat/completions`.
@@ -188,7 +206,7 @@ impl Config {
             format!("\"<set: {} chars>\"", self.api_key.len())
         };
         format!(
-            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\n",
+            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\ndisable_thinking = {}\n",
             self.base_url,
             self.model,
             masked,
@@ -199,6 +217,7 @@ impl Config {
             self.decision_url,
             self.decision_enabled,
             self.decision_timeout_secs,
+            self.disable_thinking,
         )
     }
 }
