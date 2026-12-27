@@ -322,6 +322,8 @@ mod mac {
 
     /// `CFNumberType` value for a 32-bit int (the PID attribute).
     const K_CF_NUMBER_SINT32_TYPE: i32 = 1;
+    /// `kCFNumberSInt64Type`.
+    const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
 
     /// A UI element that has not answered within this many seconds is
     /// treated as "no answer" instead of hanging the walk.
@@ -480,10 +482,19 @@ mod mac {
             K_CF_NUMBER_SINT32_TYPE,
             &mut out as *mut i32 as *mut c_void,
         ) {
-            Some(out)
-        } else {
-            None
+            return Some(out);
         }
+        // Some AX integer attributes (e.g. AXPID) come back as 64-bit CFNumbers
+        // that refuse a lossless narrowing to SInt32 — read them as SInt64.
+        let mut out64: i64 = 0;
+        if CFNumberGetValue(
+            owned.0,
+            K_CF_NUMBER_SINT64_TYPE,
+            &mut out64 as *mut i64 as *mut c_void,
+        ) {
+            return Some(out64 as i32);
+        }
+        None
     }
 
     /// Ordered children of `element` (AXChildren), each retained so it stays
