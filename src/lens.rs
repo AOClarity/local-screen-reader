@@ -1298,13 +1298,16 @@ mod tests {
     fn text_review_bindings() {
         let t0 = Instant::now();
         let mut lk = lk();
+        // Character review is unbound by default: bare Left/Right are global
+        // listen-only keys and must NOT fire a read on every arrow press in a
+        // foreign app (they stay None; bind them in [keybinds] if wanted).
         assert_eq!(
             lk.feed(KeyEvent::new(Mods::NONE, Some(Key::Right)), t0),
-            KeyAction::Command(Action::NextCharacter)
+            KeyAction::None
         );
         assert_eq!(
             lk.feed(KeyEvent::new(Mods::NONE, Some(Key::Left)), t0),
-            KeyAction::Command(Action::PreviousCharacter)
+            KeyAction::None
         );
         let ca = Mods { ctrl: true, alt: true, ..Mods::NONE };
         assert_eq!(

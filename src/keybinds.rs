@@ -525,7 +525,10 @@ pub fn default_chord(a: Action) -> Option<Chord> {
         A::WindowTitle => one(KeyEvent::leader(Key::Char('t'))),
         A::ActiveItem => one(KeyEvent::leader(Key::Tab)),
         A::FormFields => one(KeyEvent::leader(Key::Char('f'))),
-        A::Buttons => one(KeyEvent::leader(Key::Char('b'))),
+        // `Buttons` is a browse-mode quick key (plain `b`), not a leader chord;
+        // `Leader+B` stays the JAWS "read current window" command (avoid a
+        // chord collision with `ReadWindow`).
+        A::Buttons => None,
         A::ReadWindow => one(KeyEvent::leader(Key::Char('b'))),
         A::Elements => one(KeyEvent::leader(Key::F(7))),
         A::Headings => one(KeyEvent::leader(Key::F(6))),
@@ -578,8 +581,10 @@ pub fn default_chord(a: Action) -> Option<Chord> {
         A::PreviousParagraph => one(KeyEvent::ctrl(Key::Up)),
         A::NextParagraph => one(KeyEvent::ctrl(Key::Down)),
         // --- character / sentence review over the cached text ------------
-        A::NextCharacter => one(KeyEvent::new(Mods::NONE, Some(Key::Right))),
-        A::PreviousCharacter => one(KeyEvent::new(Mods::NONE, Some(Key::Left))),
+        // Character review is unbound by default: bare Left/Right are global
+        // listen-only keys and would fire on every arrow press in any app.
+        // Bind them to a leader/layered chord in `[keybinds]` if wanted.
+        A::NextCharacter | A::PreviousCharacter => None,
         A::NextSentence => one(KeyEvent::new(
             Mods { ctrl: true, alt: true, ..Mods::NONE },
             Some(Key::Char('n')),
