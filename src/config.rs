@@ -1,0 +1,156 @@
+//! Configuration loading: defaults -> TOML file -> environment overrides.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::path::PathBuf;
+
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+pub const DEFAULT_MODEL: &str = "gemma-3n";
+pub const DEFAULT_PROMPT: &str =
+    "Describe the screen for a blind user. Read visible text and explain the layout.";
+pub const DEFAULT_MAX_TOKENS: u32 = 512;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    pub prompt: String,
+    pub max_tokens: u32,
+    pub timeout_secs: u64,
+    /// Optional hotkey string for --daemon mode, e.g. "CommandOrControl+Alt+D".
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+}
+
+fn default_hotkey() -> String {
+    "CommandOrControl+Alt+D".to_string()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            base_url: DEFAULT_BASE_URL.to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            api_key: String::new(),
+            prompt: DEFAULT_PROMPT.to_string(),
+            max_tokens: DEFAULT_MAX_TOKENS,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            hotkey: default_hotkey(),
+        }
+    }
+}
+
+impl Config {
+    /// Path to the default config file: `~/.config/local-screen-reader/config.toml`
+    /// (honours `XDG_CONFIG_HOME` when set).
+    pub fn default_path() -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg)
+                    .join("local-screen-reader")
+                    .join("config.toml");
+            }
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join(".config")
+            .join("local-screen-reader")
+            .join("config.toml")
+    }
+
+    /// Load config: defaults, then the TOML file if present (explicit path
+    /// missing is an error; default path missing is fine), then env overrides.
+    pub fn load(explicit_path: Option<&PathBuf>) -> Result<(Self, Option<PathBuf>)> {
+        let (path, required) = match explicit_path {
+            Some(p) => (p.clone(), true),
+            None => (Self::default_path(), false),
+        };
+
+        let mut cfg = Config::default();
+        let mut used_path = None;
+
+        if path.exists() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading config file {}", path.display()))?;
+            let parsed: Config = toml::from_str(&text)
+                .with_context(|| format!("parsing config file {}", path.display()))?;
+            cfg = parsed;
+            used_path = Some(path.clone());
+        } else if required {
+            anyhow::bail!(
+                "config file not found: {} (create it or omit --config)",
+                path.display()
+            );
+        }
+
+        cfg.apply_env();
+        cfg.normalize();
+        Ok((cfg, used_path))
+    }
+
+    fn apply_env(&mut self) {
+        if let Ok(v) = std::env::var("LSR_BASE_URL") {
+            if !v.trim().is_empty() {
+                self.base_url = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_MODEL") {
+            if !v.trim().is_empty() {
+                self.model = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_API_KEY") {
+            self.api_key = v.trim().to_string();
+        }
+        if let Ok(v) = std::env::var("LSR_PROMPT") {
+            if !v.trim().is_empty() {
+                self.prompt = v;
+            }
+        }
+    }
+
+    /// Trailing slashes on base_url would produce `//chat/completions`.
+    fn normalize(&mut self) {
+        while self.base_url.ends_with('/') {
+            self.base_url.pop();
+        }
+    }
+
+    /// Render the effective configuration as TOML for `--list-config`.
+    pub fn render(&self) -> String {
+        let masked = if self.api_key.is_empty() {
+            "\"\"".to_string()
+        } else {
+            format!("\"<set: {} chars>\"", self.api_key.len())
+        };
+        format!(
+            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\n",
+            self.base_url,
+            self.model,
+            masked,
+            self.prompt.replace('"', "\\\""),
+            self.max_tokens,
+            self.timeout_secs,
+            self.hotkey,
+        )
+    }
+}
+
+/// Write a commented sample config to the default location (used by tests/docs).
+#[allow(dead_code)]
+pub fn sample_toml() -> String {
+    format!(
+        r#"# local-screen-reader configuration
+base_url = "{DEFAULT_BASE_URL}"
+model = "{DEFAULT_MODEL}"
+api_key = ""          # optional: local servers need none
+prompt = "{DEFAULT_PROMPT}"
+max_tokens = {DEFAULT_MAX_TOKENS}
+timeout_secs = {DEFAULT_TIMEOUT_SECS}
+hotkey = "CommandOrControl+Alt+D"
+"#
+    )
+}

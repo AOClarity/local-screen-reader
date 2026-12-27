@@ -1,0 +1,5 @@
+/target
+*.png
+*.wav
+*.aiff
+.DS_Store

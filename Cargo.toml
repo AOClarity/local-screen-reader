@@ -1,0 +1,62 @@
+[package]
+name = "local-screen-reader"
+version = "0.1.0"
+edition = "2021"
+description = "Local, BYO-model screen reader for blind and low-vision users (native Rust, no webview)"
+license = "MIT"
+rust-version = "1.77"
+
+[[bin]]
+name = "local-screen-reader"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Blocking HTTP client, rustls only (no OpenSSL, no native deps).
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
+
+# Image decoding/encoding for the PNG payload we send/read.
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+] }
+
+# Screen capture. `xcap` is used on macOS/Windows (no extra system libraries).
+# On Linux xcap >= 0.5 requires libpipewire-0.3 dev headers, so the Linux
+# default is a small direct X11 backend built on `xcb` instead.
+xcap = { version = "0.11", optional = true }
+xcb = { version = "1.5", optional = true }
+
+# Global hotkey for --daemon mode.
+global-hotkey = { version = "0.11", optional = true }
+
+[features]
+# Default = direct X11 capture (xcb) + global hotkey. Cargo features cannot
+# branch on the target OS, so `capture` (the xcap backend) is opt-in; on
+# macOS/Windows build with `--features capture` (xcap needs no extra system
+# libraries there). On Linux `capture` additionally needs the pipewire dev
+# packages, which is why it is not in the default set.
+default = ["capture-x11", "hotkey"]
+# `capture` = xcap backend (macOS / Windows; on Linux it needs
+# libpipewire-0.3-dev + libspa-0.2-dev + X11/Wayland dev headers).
+capture = ["dep:xcap"]
+# `capture-x11` = direct X11 screenshot on Linux via xcb (no extra system libs).
+capture-x11 = ["dep:xcb"]
+hotkey = ["dep:global-hotkey"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
