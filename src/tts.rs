@@ -12,6 +12,8 @@ use anyhow::{anyhow, Context, Result};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use crate::config::DEFAULT_SPEECH_RATE;
+
 #[derive(Debug, Clone)]
 pub struct Engine {
     pub name: String,
@@ -45,18 +47,26 @@ fn which(program: &str) -> Option<String> {
     None
 }
 
-/// Detect the first available TTS engine for this platform.
+/// Detect the first available TTS engine for this platform, at the default rate.
 pub fn detect() -> Option<Engine> {
+    detect_at(DEFAULT_SPEECH_RATE)
+}
+
+/// Detect the first available TTS engine for this platform, speaking at
+/// `rate_wpm` words per minute (macOS `say -r <wpm>`; Linux engines keep their
+/// own fixed speed).
+pub fn detect_at(rate_wpm: u32) -> Option<Engine> {
     #[cfg(target_os = "macos")]
     {
         if let Some(p) = which("say") {
             return Some(Engine {
                 name: "say".into(),
                 program: p,
-                args: vec![],
+                args: say_rate_args(rate_wpm),
             });
         }
     }
+    let _ = rate_wpm;
 
     #[cfg(target_os = "linux")]
     {
@@ -145,8 +155,14 @@ pub struct SpeakOutcome {
     pub warning: Option<String>,
 }
 
-/// Speak `text`. Always prints the text; speaks it if an engine is available.
+/// Speak `text` at the default rate. Always prints the text; speaks it if an
+/// engine is available.
 pub fn speak(text: &str, verbose: bool) -> SpeakOutcome {
+    speak_at(text, DEFAULT_SPEECH_RATE, verbose)
+}
+
+/// Speak `text` at `rate_wpm` words per minute (macOS `say -r <wpm>`).
+pub fn speak_at(text: &str, rate_wpm: u32, verbose: bool) -> SpeakOutcome {
     let text = text.trim();
     if text.is_empty() {
         return SpeakOutcome {
@@ -156,7 +172,7 @@ pub fn speak(text: &str, verbose: bool) -> SpeakOutcome {
         };
     }
 
-    let Some(engine) = detect() else {
+    let Some(engine) = detect_at(rate_wpm) else {
         println!("{text}");
         return SpeakOutcome {
             engine: None,
@@ -260,5 +276,36 @@ pub fn engine_summary() -> String {
     match detect() {
         Some(e) => format!("{} ({})", e.name, e.program),
         None => "none found".to_string(),
+    }
+}
+
+/// The `say` argument prefix for a rate (`say -r <wpm>`), exposed for
+/// tests/docs and used by `gui::speak_with_slot`.
+pub fn say_rate_args(rate_wpm: u32) -> Vec<String> {
+    let rate = if rate_wpm == 0 { DEFAULT_SPEECH_RATE } else { rate_wpm };
+    vec!["-r".to_string(), rate.to_string()]
+}
+
+/// The effective rate: the configured one, or the platform default when zero.
+pub fn effective_rate(rate_wpm: u32) -> u32 {
+    if rate_wpm == 0 {
+        DEFAULT_SPEECH_RATE
+    } else {
+        rate_wpm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn say_rate_args_wants_words_per_minute() {
+        assert_eq!(say_rate_args(200), vec!["-r".to_string(), "200".to_string()]);
+        // Zero is never passed through: fall back to the default rate.
+        assert_eq!(
+            say_rate_args(0),
+            vec!["-r".to_string(), DEFAULT_SPEECH_RATE.to_string()]
+        );
     }
 }

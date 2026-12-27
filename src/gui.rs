@@ -30,8 +30,11 @@ use crate::accessibility;
 use crate::ax_tree;
 use crate::capture;
 use crate::config::Config;
+use crate::cues;
 use crate::globalkeys;
-use crate::lens::{self, KeyAction, KeyEvent, LeaderKey, Lens, CHANGE_TOLERANCE};
+use crate::keybinds::BindingSet;
+use crate::lens::{self, Action, KeyAction, KeyEvent, LeaderKey, Lens, Mods, CHANGE_TOLERANCE};
+use crate::review::{self, ReviewCursor};
 use crate::screen_cache::{ScreenCache, ScreenRecord};
 use crate::screenshare;
 use crate::systemone;
@@ -66,6 +69,8 @@ enum Job {
     DescribeImage(PathBuf),
     /// Speak a stub description (exercises the TTS path only).
     Mock,
+    /// Speak a short text directly (review cursor, help, speech-rate feedback).
+    SpeakText(String),
 }
 
 impl Job {
@@ -74,6 +79,7 @@ impl Job {
             Job::Lens(l) => format!("{}: capturing screen…", l.name()),
             Job::DescribeImage(_) => "loading image…".to_string(),
             Job::Mock => "speaking mock description…".to_string(),
+            Job::SpeakText(t) => format!("speaking: {}", short(t, 48)),
         }
     }
 
@@ -82,6 +88,7 @@ impl Job {
             Job::Lens(l) => l.name().to_string(),
             Job::DescribeImage(_) => "Describe image".to_string(),
             Job::Mock => "Mock".to_string(),
+            Job::SpeakText(_) => "Read".to_string(),
         }
     }
 }
@@ -104,6 +111,12 @@ enum WorkerMsg {
     /// The always-on observer finished describing a screen and updated the
     /// cache; carries the new summary for the description pane.
     CacheUpdated(String),
+    /// The review-cursor document changed (a lens answered from the cache):
+    /// the flattened text of the screen record the cursor walks over.
+    ReviewText(String),
+    /// A job message tagged with the job generation it belongs to. The UI
+    /// drops messages from superseded jobs so a new command always wins.
+    JobMsg { gen: u64, msg: Box<WorkerMsg> },
 }
 
 /// The always-on screen observer: capture → hash → (on change) System One +
@@ -131,8 +144,29 @@ struct App {
     description: String,
     busy: bool,
 
-    /// Leader-key / quick-key state machine.
+    /// Leader-key / quick-key / layered state machine (built from `bindings`).
     keys: LeaderKey,
+    /// The effective binding set (parsed from `cfg.keybinds`, with defaults for
+    /// missing/invalid entries).
+    bindings: BindingSet,
+    /// Editable chord text, one per action (the "Keyboard shortcuts" panel).
+    chord_edits: Vec<(Action, String)>,
+    /// Chords in `chord_edits` that failed to parse (action name + reason).
+    chord_errors: Vec<String>,
+    /// Speech rate in words per minute (`say -r <wpm>` on macOS).
+    speech_rate: u32,
+    /// The review cursor over the last described screen (JAWS text review).
+    review: ReviewCursor,
+    /// The screen record the review cursor is currently positioned in.
+    review_text: String,
+    /// Generation of the newest job; a new command bumps it so older job
+    /// messages are dropped instead of overwriting the new result.
+    job_gen: u64,
+    /// Whether the last write to config.toml succeeded (status text).
+    save_status: String,
+    /// The "Keyboard shortcuts" panel state (opened by Leader+J / the app
+    /// window command).
+    open_shortcuts: bool,
     /// Speech output on/off (Leader+S, like NVDA's Insert+S). Shared with the
     /// observer thread so toggling it there works live.
     speech_on: Arc<AtomicBool>,
@@ -163,6 +197,112 @@ struct App {
     /// Handle to the currently speaking child process, so "Stop Speaking" can
     /// kill it (best effort).
     speak_child: Arc<Mutex<Option<std::process::Child>>>,
+    /// Bumped on every job start and every stop/pre-empt, so a speech thread
+    /// that has not spawned its child yet aborts instead of starting stale
+    /// speech.
+    speak_gen: Arc<Mutex<u64>>,
+    /// Audible toggle cues (earcons). Deliberately a *separate* player (own
+    /// child slot) from speech: cue playback is not gated by `speech_on`, so
+    /// the "speech off" cue is still heard, and a speech pre-empt cannot
+    /// cancel a cue.
+    cues: cues::CuePlayer,
+    /// Volume for the cues, from `cfg.cue_volume` (clamped 0..=1).
+    cue_volume: f32,
+}
+
+/// One movement of the review cursor (the JAWS text-review commands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewMove {
+    NextWord,
+    PrevWord,
+    CurrentLine,
+    Top,
+    Bottom,
+    NextParagraph,
+    PrevParagraph,
+    NextSentence,
+    PrevSentence,
+    NextChar,
+    PrevChar,
+}
+
+/// One step of the review cursor: returns the text to speak (or `None` at the
+/// end of the text) and a short position label ("char 7 of 42").
+fn review_step(cursor: &mut ReviewCursor, mv: ReviewMove) -> (Option<String>, String) {
+    let text = match mv {
+        ReviewMove::NextWord => cursor.next_word(),
+        ReviewMove::PrevWord => cursor.prev_word(),
+        ReviewMove::CurrentLine => Some(cursor.current_line()),
+        ReviewMove::Top => Some(cursor.top_of_text()),
+        ReviewMove::Bottom => Some(cursor.bottom_of_text()),
+        ReviewMove::NextParagraph => Some(cursor.next_paragraph()),
+        ReviewMove::PrevParagraph => Some(cursor.prev_paragraph()),
+        ReviewMove::NextSentence => Some(cursor.next_sentence()),
+        ReviewMove::PrevSentence => Some(cursor.prev_sentence()),
+        ReviewMove::NextChar => cursor.next_char(),
+        ReviewMove::PrevChar => cursor.prev_char(),
+    };
+    let pos = format!(
+        "char {} of {}",
+        cursor.char_index(),
+        cursor.text().chars().count()
+    );
+    (text, pos)
+}
+
+/// The action whose configured chord names a lens (for the "last action" line).
+fn action_to_lens_action(lens: Lens) -> Action {
+    match lens {
+        Lens::SayAll => Action::SayAll,
+        Lens::WindowTitle => Action::WindowTitle,
+        Lens::Elements => Action::Elements,
+        Lens::ReadWindow => Action::ReadWindow,
+        Lens::Headings => Action::Headings,
+        Lens::Links => Action::Elements,
+        Lens::Buttons => Action::Buttons,
+        Lens::Fields => Action::FormFields,
+        Lens::Tables => Action::Tables,
+        Lens::EditFields => Action::EditFields,
+        Lens::Graphic => Action::Graphic,
+        Lens::Lists => Action::Lists,
+        Lens::ActiveItem => Action::ActiveItem,
+    }
+}
+
+/// A short clipping of `t` for the status line.
+fn short(t: &str, max: usize) -> String {
+    let t = t.trim().replace('\n', " ");
+    if t.chars().count() <= max {
+        t
+    } else {
+        let cut: String = t.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+/// `Leader+Space,H` — the layered-command help text, generated from the
+/// effective bindings.
+fn layered_help_text(bindings: &BindingSet) -> String {
+    let mut out = String::from("Layered commands. Press Leader plus Space, then: ");
+    let mut any = false;
+    for (chord, _action, what) in bindings.rows() {
+        if let Some((first, second)) = chord.split_once(',') {
+            if first.eq_ignore_ascii_case("Leader+Space") {
+                out.push_str(&format!("{second}: {what}. "));
+                any = true;
+            }
+        }
+    }
+    if !any {
+        out.push_str("(no layered commands are bound)");
+    }
+    out
+}
+
+/// The path of the config file that Save writes (the same one `Config::load`
+/// reads by default).
+fn config_path() -> Option<PathBuf> {
+    Some(Config::default_path())
 }
 
 impl App {
@@ -180,6 +320,15 @@ impl App {
         } else {
             "ready".to_string()
         };
+        let bindings = cfg.bindings();
+        let chord_edits = Action::ALL
+            .iter()
+            .map(|a| (*a, bindings.chord_text(*a)))
+            .collect();
+        let speech_rate = cfg.speech_rate;
+        // Cue setup from the config before `cfg` is moved into the struct.
+        let cue_volume = cfg.cue_volume.clamp(0.0, 1.0);
+        let cue_player = cues::CuePlayer::new(cfg.cues, verbose);
         App {
             base_url: cfg.base_url.clone(),
             model: cfg.model.clone(),
@@ -190,7 +339,16 @@ impl App {
             status,
             description: String::new(),
             busy: false,
-            keys: LeaderKey::new(),
+            keys: LeaderKey::with_bindings(&bindings),
+            bindings,
+            chord_edits,
+            chord_errors: Vec::new(),
+            speech_rate,
+            review: ReviewCursor::new(),
+            review_text: String::new(),
+            job_gen: 0,
+            save_status: String::new(),
+            open_shortcuts: false,
             speech_on: Arc::new(AtomicBool::new(true)),
             auto_read: Arc::new(AtomicBool::new(true)),
             observer: Observer {
@@ -208,6 +366,9 @@ impl App {
             tx,
             rx,
             speak_child: Arc::new(Mutex::new(None)),
+            speak_gen: Arc::new(Mutex::new(0)),
+            cues: cue_player,
+            cue_volume,
         }
     }
 
@@ -222,14 +383,17 @@ impl App {
         let verbose = self.verbose;
         let tx = self.tx.clone();
         let child_slot = Arc::clone(&self.speak_child);
+        let speak_gen = Arc::clone(&self.speak_gen);
         let cache = Arc::clone(&self.cache);
         let auto_read = Arc::clone(&self.auto_read);
         let speech_on = Arc::clone(&self.speech_on);
+        let cues = self.cues.clone();
         let ctx = ctx.clone();
 
         let handle = std::thread::spawn(move || {
             observer_loop(
-                cfg, verbose, &tx, &child_slot, &cache, auto_read, speech_on, &stop, &ctx,
+                cfg, verbose, &tx, &child_slot, &speak_gen, &cache, auto_read, speech_on, &cues,
+                &stop, &ctx,
             );
         });
         self.observer.handle = Some(handle);
@@ -324,25 +488,41 @@ impl App {
         cfg
     }
 
+    /// Start a job. A new job always wins: any job already running is
+    /// superseded (its late messages are dropped by generation) and its speech
+    /// is killed first, so the new command never waits behind a stale one and
+    /// two voices never overlap.
     fn start(&mut self, job: Job, ctx: &Context) {
-        if self.busy {
-            return;
-        }
+        self.job_gen = self.job_gen.wrapping_add(1);
+        let gen = self.job_gen;
+        bump_speech_gen(&self.speak_gen);
+        let speech_gen = current_speech_gen(&self.speak_gen);
         self.busy = true;
         self.status = job.status_text();
 
         let cfg = self.effective_config();
         let verbose = self.verbose;
         let speak = self.speech_on.load(Ordering::SeqCst);
+        let rate = tts::effective_rate(self.speech_rate);
         let tx = self.tx.clone();
         let child_slot = Arc::clone(&self.speak_child);
+        let speak_gen = Arc::clone(&self.speak_gen);
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            // Order: kill whatever was speaking first (the UI already did it
+            // for dispatched commands; this closes the race for button paths).
+            kill_slot(&child_slot);
             let status_send = |s: String| {
-                let _ = tx.send(WorkerMsg::Status(s));
+                let _ = tx.send(WorkerMsg::JobMsg {
+                    gen,
+                    msg: Box::new(WorkerMsg::Status(s)),
+                });
             };
-            let result = run_job(&job, &cfg, verbose, speak, &tx, &child_slot, &status_send);
+            let result = run_job(
+                &job, &cfg, verbose, speak, rate, speech_gen, &tx, &child_slot, &speak_gen,
+                &status_send,
+            );
             let done = match result {
                 Ok((status, warning)) => WorkerMsg::Done { status, warning },
                 Err(e) => {
@@ -357,22 +537,28 @@ impl App {
                     }
                 }
             };
-            let _ = tx.send(done);
+            let _ = tx.send(WorkerMsg::JobMsg {
+                gen,
+                msg: Box::new(done),
+            });
             ctx.request_repaint();
         });
     }
 
     /// Best-effort stop of the speech child process.
+    ///
+    /// The mutex is held only to take the child out of the slot; the `kill()`
+    /// and `wait()` happen OUTSIDE the lock, so a worker thread polling the
+    /// slot (`wait_or_stop`) can never be blocked by us.
     fn stop_speaking(&mut self) {
-        let mut guard = match self.speak_child.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        match guard.as_mut() {
+        let (child, speech_bumped) = self.take_speech();
+        // Invalidate any speech thread that has not spawned its child yet.
+        if speech_bumped {
+            bump_speech_gen(&self.speak_gen);
+        }
+        match child {
             Some(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                *guard = None;
+                kill_child(child);
                 self.status = "speech stopped".to_string();
             }
             None => {
@@ -381,16 +567,175 @@ impl App {
         }
     }
 
+    /// Audible feedback for a state toggle: the cue is chosen from the new
+    /// state (ON = rising, OFF = falling). This is the ONE call site shared by
+    /// the keyboard/leader dispatch and the GUI checkboxes, so every path
+    /// plays exactly one cue. Non-blocking: `CuePlayer::play` only enqueues;
+    /// cues are off (silent no-op) when `cues = false`, under `--mock`, or
+    /// when no audio player exists.
+    fn cue(&self, on_cue: usize, off_cue: usize, on: bool) {
+        if !self.cfg.cues {
+            return;
+        }
+        self.cues.play(cues::for_toggle(on, on_cue, off_cue), self.cue_volume);
+    }
+
+    /// The "speech" toggle cue (rising = on, falling = off).
+    fn cue_speech(&self, on: bool) {
+        self.cue(cues::SPEECH_ON, cues::SPEECH_OFF, on);
+    }
+
+    /// The "quick-key mode" toggle cue.
+    fn cue_quick_keys(&self, on: bool) {
+        self.cue(cues::QUICK_KEYS_ON, cues::QUICK_KEYS_OFF, on);
+    }
+
+    /// The "auto-read changes" toggle cue.
+    fn cue_auto_read(&self, on: bool) {
+        self.cue(cues::AUTO_READ_ON, cues::AUTO_READ_OFF, on);
+    }
+
+    /// The soft "leader / layered mode armed" blip.
+    fn cue_layer(&self) {
+        if self.cfg.cues {
+            self.cues.play(cues::LAYER_ON, self.cue_volume);
+        }
+    }
+
+    /// Take the speech child out of the slot and bump the speech generation
+    /// **while the slot mutex is held**, so an older job thread can never
+    /// spawn stale speech behind the UI thread's back. The `kill()`/`wait()`
+    /// still happen outside the lock: the mutex is never held across a
+    /// potentially slow operation.
+    fn take_speech(&mut self) -> (Option<std::process::Child>, bool) {
+        match self.speak_child.lock() {
+            Ok(mut guard) => {
+                let child = guard.take();
+                if let Ok(mut g) = self.speak_gen.lock() {
+                    *g = g.wrapping_add(1);
+                }
+                (child, true)
+            }
+            Err(_) => (None, false),
+        }
+    }
+
+    /// Stop the current speech *before* starting a new command, so two voices
+    /// never overlap. Returns `true` when something was actually killed.
+    ///
+    /// Called at the top of every dispatched read/command (request: "doesnt
+    /// auto stop when i click a different key command").
+    fn preempt_speech(&mut self) -> bool {
+        let (child, _) = self.take_speech();
+        match child {
+            Some(child) => {
+                kill_child(child);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Re-parse the editable chord texts and apply them to the state machine.
+    /// Invalid chords are reported (and keep the previous/default binding).
+    fn apply_chord_edits(&mut self) {
+        let mut pairs = Vec::new();
+        self.chord_errors.clear();
+        for (action, text) in &self.chord_edits {
+            match lens::validate_chord(text) {
+                Ok(()) => pairs.push((action.name().to_string(), text.clone())),
+                Err(e) => {
+                    self.chord_errors.push(format!("{} = {:?}: {e}", action.name(), text));
+                    // Keep the previous binding for this action.
+                    if let Some(prev) = self.bindings.get(*action) {
+                        pairs.push((action.name().to_string(), prev.render()));
+                    }
+                }
+            }
+        }
+        self.bindings = BindingSet::from_pairs(&pairs);
+        self.keys.load(&self.bindings);
+    }
+
+    /// Write the current configuration (fields + keybinds) to the config file.
+    fn save_config(&mut self) {
+        let path = match config_path() {
+            Some(p) => p,
+            None => {
+                self.save_status = "could not determine a config path".to_string();
+                return;
+            }
+        };
+        let mut cfg = self.effective_config();
+        cfg.speech_rate = self.speech_rate;
+        cfg.keybinds = self
+            .bindings
+            .rows()
+            .into_iter()
+            .map(|(chord, a, _)| (a.name().to_string(), chord))
+            .collect();
+        let mut text = cfg.render();
+        text.push('\n');
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.cfg = cfg;
+                self.save_status = format!("saved {}", path.display());
+            }
+            Err(e) => {
+                self.save_status = format!("could not save {}: {e}", path.display());
+            }
+        }
+    }
+
+    /// Raise the app window (JAWS "Jaws window" equivalent): there is no
+    /// separate JAWS window, so this focuses our own and opens the accelerator
+    /// section.
+    fn raise_window(&mut self, ctx: &Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        self.open_shortcuts = true;
+        self.last_action = "open the app window".to_string();
+        self.status = "Local Screen Reader window — shortcuts panel opened".to_string();
+    }
+
+    /// Speak a short text through the normal job path (killing old speech
+    /// first), or just show it when speech is off.
+    fn say(&mut self, text: &str, ctx: &Context) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.description = text.clone();
+        if !self.speech_on.load(Ordering::SeqCst) {
+            self.status = format!("speech off: {text}");
+            return;
+        }
+        self.preempt_speech();
+        self.start(Job::SpeakText(text), ctx);
+    }
+
     /// Answer one lens "cache-first": capture the screen, hash it, and serve
     /// from the always-on observer's cache if it has a record for (or near)
     /// that hash — instant, no model call. On a cache miss, fall back to the
     /// full capture → describe → speak job.
     fn start_cached_lens(&mut self, lens: Lens, ctx: &Context) {
+        // A new command always pre-empts whatever is speaking right now.
+        self.preempt_speech();
+        self.job_gen = self.job_gen.wrapping_add(1);
+        let gen = self.job_gen;
+        bump_speech_gen(&self.speak_gen);
+        let speech_gen = current_speech_gen(&self.speak_gen);
+
         let cfg = self.effective_config();
         let verbose = self.verbose;
         let speak = self.speech_on.load(Ordering::SeqCst);
+        let rate = tts::effective_rate(self.speech_rate);
         let tx = self.tx.clone();
         let child_slot = Arc::clone(&self.speak_child);
+        let speak_gen = Arc::clone(&self.speak_gen);
         let cache = Arc::clone(&self.cache);
         let ctx = ctx.clone();
 
@@ -398,22 +743,33 @@ impl App {
         self.status = format!("{}: reading screen…", lens.name());
 
         std::thread::spawn(move || {
+            let send = |msg: WorkerMsg| {
+                let _ = tx.send(WorkerMsg::JobMsg {
+                    gen,
+                    msg: Box::new(msg),
+                });
+            };
             // 1) Fast path: the observer already described this screen.
             if let Ok(png) = capture::capture_primary_screen_png() {
                 if let Some(hash) = lens::screen_hash(&png) {
                     if let Ok(c) = cache.lock() {
                         if let Some(rec) = c.best_for(hash).cloned() {
                             let text = lens_text(&lens, &rec);
-                            let _ = tx.send(WorkerMsg::Description(text.clone()));
-                            let _ = tx.send(WorkerMsg::Status(format!(
+                            send(WorkerMsg::Description(text.clone()));
+                            // The review cursor follows the newest screen.
+                            send(WorkerMsg::ReviewText(review::review_text(&rec)));
+                            send(WorkerMsg::Status(format!(
                                 "{}: from cache (kind: {}, source: {})",
                                 lens.name(),
                                 if rec.kind.is_empty() { "—" } else { &rec.kind },
                                 rec.source.label()
                             )));
                             if speak && !text.is_empty() {
-                                let outcome = speak_with_slot(&text, verbose, &child_slot);
-                                let _ = tx.send(WorkerMsg::Done {
+                                send(WorkerMsg::Status(format!("{}: speaking…", lens.name())));
+                                let outcome = speak_with_slot(
+                                    &text, verbose, rate, speech_gen, &child_slot, &speak_gen,
+                                );
+                                send(WorkerMsg::Done {
                                     status: format!(
                                         "{}: {}",
                                         lens.name(),
@@ -422,7 +778,7 @@ impl App {
                                     warning: None,
                                 });
                             } else {
-                                let _ = tx.send(WorkerMsg::Done {
+                                send(WorkerMsg::Done {
                                     status: format!("{}: from cache (speech off)", lens.name()),
                                     warning: None,
                                 });
@@ -436,9 +792,15 @@ impl App {
 
             // 2) Cache miss → full job.
             let status_send = |s: String| {
-                let _ = tx.send(WorkerMsg::Status(s));
+                let _ = tx.send(WorkerMsg::JobMsg {
+                    gen,
+                    msg: Box::new(WorkerMsg::Status(s)),
+                });
             };
-            let result = run_job(&Job::Lens(lens), &cfg, verbose, speak, &tx, &child_slot, &status_send);
+            let result = run_job(
+                &Job::Lens(lens), &cfg, verbose, speak, rate, speech_gen, &tx, &child_slot,
+                &speak_gen, &status_send,
+            );
             let done = match result {
                 Ok((status, warning)) => WorkerMsg::Done { status, warning },
                 Err(e) => WorkerMsg::Done {
@@ -446,7 +808,10 @@ impl App {
                     warning: None,
                 },
             };
-            let _ = tx.send(done);
+            let _ = tx.send(WorkerMsg::JobMsg {
+                gen,
+                msg: Box::new(done),
+            });
             ctx.request_repaint();
         });
     }
@@ -457,104 +822,306 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             any = true;
             match msg {
-                WorkerMsg::Status(s) => self.status = s,
-                WorkerMsg::Description(d) => self.description = d,
-                WorkerMsg::CacheUpdated(d) => self.description = d,
-                WorkerMsg::PermissionNeeded(m) => {
-                    self.permission_needed = true;
-                    self.permission_msg = m;
-                }
-                WorkerMsg::GlobalKey(ev) => {
-                    // System-wide key: feed the SAME leader state machine as
-                    // the in-window egui keys.
-                    self.feed_key_event(ev, ctx);
-                }
-                // Only ever sent when `global-keys` is compiled in; the arm is
-                // always present so the match stays exhaustive.
-                WorkerMsg::GlobalListener(failure) => {
-                    eprintln!("warning: {}", failure.describe());
-                    if failure.looks_like_permission() {
-                        self.accessibility_needed = true;
-                        self.status = accessibility::PERMISSION_MESSAGE.to_string();
-                    } else {
-                        self.status = format!(
-                            "{} (global shortcuts off; in-window keys still work)",
-                            failure.describe()
-                        );
+                WorkerMsg::JobMsg { gen, msg } => {
+                    // Messages from a superseded job are dropped: a new command
+                    // pre-empted that job and must not be overwritten by it.
+                    if gen == self.job_gen {
+                        self.apply_worker_msg(*msg, ctx);
                     }
                 }
-                WorkerMsg::Done { status, warning } => {
-                    self.status = match warning {
-                        Some(w) => format!("{status} ({w})"),
-                        None => status,
-                    };
-                    self.busy = false;
-                }
+                other => self.apply_worker_msg(other, ctx),
             }
         }
         any
     }
 
-    /// Feed one key through the leader-key state machine and act on the result.
+    /// Fold one worker message into UI state.
+    fn apply_worker_msg(&mut self, msg: WorkerMsg, ctx: &Context) {
+        match msg {
+            WorkerMsg::Status(s) => self.status = s,
+            WorkerMsg::Description(d) => self.description = d,
+            WorkerMsg::CacheUpdated(d) => self.description = d,
+            WorkerMsg::ReviewText(text) => {
+                if text != self.review_text {
+                    self.review_text = text.clone();
+                    self.review.set_text(&text);
+                }
+            }
+            WorkerMsg::PermissionNeeded(m) => {
+                self.permission_needed = true;
+                self.permission_msg = m;
+            }
+            WorkerMsg::GlobalKey(ev) => {
+                // System-wide key: feed the SAME leader state machine as
+                // the in-window egui keys.
+                self.feed_key_event(ev, ctx);
+            }
+            // Only ever sent when `global-keys` is compiled in; the arm is
+            // always present so the match stays exhaustive.
+            WorkerMsg::GlobalListener(failure) => {
+                eprintln!("warning: {}", failure.describe());
+                if failure.looks_like_permission() {
+                    self.accessibility_needed = true;
+                    self.status = accessibility::PERMISSION_MESSAGE.to_string();
+                } else {
+                    self.status = format!(
+                        "{} (global shortcuts off; in-window keys still work)",
+                        failure.describe()
+                    );
+                }
+            }
+            WorkerMsg::Done { status, warning } => {
+                self.status = match warning {
+                    Some(w) => format!("{status} ({w})"),
+                    None => status,
+                };
+                self.busy = false;
+            }
+            WorkerMsg::JobMsg { gen, msg } => {
+                if gen == self.job_gen {
+                    self.apply_worker_msg(*msg, ctx);
+                }
+            }
+        }
+    }
+
+    /// Feed one key through the leader-key / layered state machine and act on
+    /// the result.
     ///
     /// This is the single dispatch point for BOTH key paths: the global
     /// listener (`WorkerMsg::GlobalKey`) and the in-window egui keys
     /// (`handle_keys`). Behaviour is therefore identical whether the app window
     /// has focus or another app is frontmost.
     fn feed_key_event(&mut self, ev: KeyEvent, ctx: &Context) {
-        // One tick order for the whole batch of keys pressed this frame.
         let action = self.keys.feed(ev, Instant::now());
         match action {
             KeyAction::LeaderArmed => {
-                self.status = "leader armed (Insert/Caps Lock) — press a command key".into();
-                self.last_action = "leader".to_string();
+                self.cue_layer();
+                self.last_action = "leader (Insert/Caps Lock)".to_string();
+                self.status =
+                    "leader armed — press a command key, or Space for the layered commands".into();
+            }
+            KeyAction::LayerArmed => {
+                self.cue_layer();
+                self.last_action = "layered prefix (Leader+Space)".to_string();
+                self.status = format!("layered mode — press a key ({})", Action::layered_help());
             }
             KeyAction::Read(lens) => {
-                let chord = match lens {
-                    Lens::SayAll => "Insert/Caps + Down",
-                    Lens::WindowTitle => "Insert/Caps + T",
-                    Lens::Elements => "Insert/Caps + F7",
-                    Lens::ReadWindow => "Insert/Caps + B",
-                    Lens::Headings => "quick key H",
-                    Lens::Links => "quick key K",
-                    Lens::Buttons => "quick key B",
-                    Lens::Fields => "quick key F",
-                    Lens::Tables => "quick key T",
-                };
+                let chord = self.bindings.chord_text(action_to_lens_action(lens));
                 self.last_action = format!("{} — {chord}", lens.name());
                 self.start_cached_lens(lens, ctx);
             }
-            KeyAction::ToggleSpeech => {
+            KeyAction::Command(a) => self.run_action(a, ctx),
+            KeyAction::QuickKeysOff => {
+                self.cue_quick_keys(false);
+                self.last_action = "leave quick-key mode".to_string();
+                self.status = "quick keys off — letters type normally again".to_string();
+            }
+            KeyAction::None => {}
+        }
+    }
+
+    /// Run one non-read command.
+    fn run_action(&mut self, a: Action, ctx: &Context) {
+        self.last_action = format!("{} — {}", a.description(), self.bindings.chord_text(a));
+        match a {
+            Action::QuickKeys => {
+                let on = !self.keys.quick_keys();
+                self.keys.set_quick_keys(on);
+                self.cue_quick_keys(on);
+                self.status = if on {
+                    Action::quick_key_help().to_string()
+                } else {
+                    "quick keys off — letters type normally again".to_string()
+                };
+            }
+            Action::StopSpeech => {
+                // Bare Ctrl: stop the voice, no new read.
+                self.stop_speaking();
+            }
+            Action::ToggleSpeech | Action::SpeechToggle => {
                 let on = !self.speech_on.load(Ordering::SeqCst);
                 self.speech_on.store(on, Ordering::SeqCst);
-                self.last_action = "toggle speech".to_string();
+                if !on {
+                    // Pre-empts *speech* only: the cue player is a separate
+                    // slot, so the falling "speech off" cue is not cancelled.
+                    self.preempt_speech();
+                }
+                self.cue_speech(on);
                 self.status = if on {
                     "speech on".to_string()
                 } else {
                     "speech off (descriptions still update)".to_string()
                 };
             }
-            KeyAction::Quit => {
+            Action::SpeechRate | Action::ChangeSpeechRate | Action::AdjustSpeechRate => {
+                self.cycle_speech_rate(ctx, 1);
+            }
+            Action::RateOption1 => self.set_rate_option(1, ctx),
+            Action::RateOption2 => self.set_rate_option(2, ctx),
+            Action::RateOption3 => self.set_rate_option(3, ctx),
+            Action::RateOption4 => self.set_rate_option(4, ctx),
+            Action::RateOption5 => self.set_rate_option(5, ctx),
+            Action::RefreshScreen => {
+                // Force a fresh capture + describe even when the cache has a
+                // record for the current screen: drop the record first.
+                if let Ok(mut c) = self.cache.lock() {
+                    *c = ScreenCache::new();
+                }
+                self.status = "refreshing the screen…".to_string();
+                self.start_cached_lens(Lens::SayAll, ctx);
+            }
+            Action::AppWindow | Action::SettingsCenter | Action::OptionsMenu => {
+                // There is no separate settings window: the app window IS the
+                // settings center, so raise it and open the shortcuts panel.
+                self.raise_window(ctx);
+            }
+            Action::Hotkeys | Action::Help | Action::AppKeystrokes => {
+                let help = self.bindings.help_text();
+                self.say(&help, ctx);
+            }
+            Action::LayeredHelp => {
+                let help = layered_help_text(&self.bindings);
+                self.say(&help, ctx);
+            }
+            Action::Quit => {
                 self.request_quit = true;
             }
-            KeyAction::ToggleQuickKeys => {
-                let on = !self.keys.quick_keys();
-                self.keys.set_quick_keys(on);
-                self.last_action = "toggle quick-key mode".to_string();
-                self.status = if on {
-                    "quick keys on: H headings · K links · B buttons · F form fields · \
-                     T tables · Escape to exit"
-                        .to_string()
-                } else {
-                    "quick keys off".to_string()
-                };
+            // --- text review over the cached screen ---------------------
+            Action::NextWord => self.review_move(ctx, ReviewMove::NextWord),
+            Action::PreviousWord => self.review_move(ctx, ReviewMove::PrevWord),
+            Action::CurrentLine => self.review_move(ctx, ReviewMove::CurrentLine),
+            Action::TopOfPage | Action::TopOfDocument => self.review_move(ctx, ReviewMove::Top),
+            Action::BottomOfPage | Action::BottomOfDocument => {
+                self.review_move(ctx, ReviewMove::Bottom)
             }
-            KeyAction::QuickKeysOff => {
-                self.last_action = "leave quick-key mode".to_string();
+            Action::NextWordDoc => self.review_move(ctx, ReviewMove::NextWord),
+            Action::PreviousWordDoc => self.review_move(ctx, ReviewMove::PrevWord),
+            Action::NextParagraph => self.review_move(ctx, ReviewMove::NextParagraph),
+            Action::PreviousParagraph => self.review_move(ctx, ReviewMove::PrevParagraph),
+            Action::NextCharacter => self.review_move(ctx, ReviewMove::NextChar),
+            Action::PreviousCharacter => self.review_move(ctx, ReviewMove::PrevChar),
+            Action::NextSentence => self.review_move(ctx, ReviewMove::NextSentence),
+            Action::PreviousSentence => self.review_move(ctx, ReviewMove::PrevSentence),
+            Action::TableCell => {
+                let cell = self
+                    .cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.latest().and_then(review::current_table_cell));
+                match cell {
+                    Some(text) => {
+                        self.last_action = format!("table cell — {text}");
+                        self.say(&text, ctx);
+                    }
+                    None => {
+                        self.status = "(no table on this screen)".to_string();
+                    }
+                }
+            }
+            Action::TableMoveUp | Action::TableMoveDown => {
+                // Best effort: the tables list is the only table structure a
+                // screen-capture reader has.
+                self.speak_latest_list("tables", ctx);
+            }
+            Action::TableMoveLeft | Action::TableMoveRight => {
+                self.speak_latest_list("tables", ctx);
+            }
+            // --- reads ------------------------------------------------
+            Action::SayAll => self.start_cached_lens(Lens::SayAll, ctx),
+            Action::WindowTitle => self.start_cached_lens(Lens::WindowTitle, ctx),
+            Action::ReadWindow => self.start_cached_lens(Lens::ReadWindow, ctx),
+            Action::ActiveItem => self.start_cached_lens(Lens::ActiveItem, ctx),
+            Action::Elements => self.start_cached_lens(Lens::Elements, ctx),
+            Action::Headings | Action::PrevHeadings => self.start_cached_lens(Lens::Headings, ctx),
+            Action::Buttons => self.start_cached_lens(Lens::Buttons, ctx),
+            Action::FormFields => self.start_cached_lens(Lens::Fields, ctx),
+            Action::EditFields | Action::PrevFields => {
+                self.start_cached_lens(Lens::EditFields, ctx)
+            }
+            Action::Tables => self.start_cached_lens(Lens::Tables, ctx),
+            Action::Graphic => self.start_cached_lens(Lens::Graphic, ctx),
+            Action::Lists => self.start_cached_lens(Lens::Lists, ctx),
+            Action::QuickKeysOff => {
+                let was_on = self.keys.quick_keys();
+                self.keys.set_quick_keys(false);
+                if was_on {
+                    self.cue_quick_keys(false);
+                }
                 self.status = "quick keys off".to_string();
             }
-            KeyAction::None => {}
         }
+    }
+
+    /// Cycle the speech rate by `step` positions through [`config::SPEECH_RATES`]
+    /// and announce the new rate ("rate 200").
+    fn cycle_speech_rate(&mut self, ctx: &Context, step: i32) {
+        let rates = crate::config::SPEECH_RATES;
+        let cur = self.speech_rate;
+        let pos = rates.iter().position(|r| *r == cur).unwrap_or(2) as i32;
+        let n = rates.len() as i32;
+        let next = ((pos + step).rem_euclid(n)) as usize;
+        self.speech_rate = rates[next];
+        self.cfg.speech_rate = self.speech_rate;
+        let msg = format!("rate {}", self.speech_rate);
+        self.status = format!("{msg} wpm");
+        self.last_action = msg.clone();
+        self.say(&msg, ctx);
+    }
+
+    /// `Leader+Space,1..5`: pick the n-th rate option and announce it.
+    fn set_rate_option(&mut self, n: u32, ctx: &Context) {
+        let rates = crate::config::SPEECH_RATES;
+        let idx = (n as usize).saturating_sub(1).min(rates.len() - 1);
+        self.speech_rate = rates[idx];
+        self.cfg.speech_rate = self.speech_rate;
+        let msg = format!("rate {}", self.speech_rate);
+        self.status = format!("{msg} wpm");
+        self.last_action = msg.clone();
+        self.say(&msg, ctx);
+    }
+
+    /// Speak the newest cached list of a kind (best effort for table movement).
+    fn speak_latest_list(&mut self, kind: &str, ctx: &Context) {
+        let list = self.cache.lock().ok().and_then(|c| {
+            c.latest().map(|r| match kind {
+                "tables" => r.tables.join("; "),
+                "links" => r.links.join("; "),
+                _ => String::new(),
+            })
+        });
+        let text = list
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("(no {kind} on this screen)"));
+        self.say(&text, ctx);
+    }
+
+    /// Move the review cursor over the cached screen text and speak the new
+    /// position. When there is no cached text yet, fall back to the lens job.
+    fn review_move(&mut self, ctx: &Context, mv: ReviewMove) {
+        if self.review_text.trim().is_empty() {
+            // No described screen yet: fall back to the existing lens job so
+            // the command still produces speech.
+            self.status = "no cached screen text — reading the screen instead".to_string();
+            self.start_cached_lens(Lens::SayAll, ctx);
+            return;
+        }
+        let (text, pos) = review_step(&mut self.review, mv);
+        match text {
+            Some(t) if !t.trim().is_empty() => {
+                self.last_action = format!("review — {pos}");
+                self.say(&t, ctx);
+            }
+            _ => {
+                self.status = "end of the cached screen text".to_string();
+            }
+        }
+    }
+
+    /// The pre-egui version of `review_move`, kept for tests.
+    #[cfg(test)]
+    fn review_move_text(&mut self, mv: ReviewMove) -> Option<String> {
+        review_step(&mut self.review, mv).0
     }
 
     /// Feed this frame's in-window egui key events through the leader-key
@@ -569,8 +1136,11 @@ impl App {
             self.keys.reset();
             return;
         }
-        // Only a plain key press (no Ctrl/Alt/Cmd, not a key repeat) counts.
-        let pressed: Vec<Key> = ctx.input(|i| {
+        // Key presses with their modifiers. Repeats are ignored (a held key
+        // must not re-trigger a command), and so are Cmd/Ctrl chords that the
+        // bindings do not use (the state machine only matches bound chords, so
+        // Ctrl+C / Cmd+V still reach the app's own text fields).
+        let pressed: Vec<KeyEvent> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
@@ -580,7 +1150,7 @@ impl App {
                         repeat: false,
                         modifiers,
                         ..
-                    } if !modifiers.ctrl && !modifiers.alt && !modifiers.command => Some(*key),
+                    } => key_to_event_with(*key, *modifiers),
                     _ => None,
                 })
                 .collect()
@@ -591,38 +1161,109 @@ impl App {
         }
 
         let ctx = ctx.clone();
-        for key in pressed {
-            // Keys the shortcuts don't use still disarm a pending leader.
-            let ev = key_to_event(key).unwrap_or(KeyEvent::Other);
+        for ev in pressed {
             self.feed_key_event(ev, &ctx);
         }
     }
 }
 
-/// Map an egui key to the key events the leader state machine understands.
+/// Map an egui key to the state machine's [`KeyEvent`].
 ///
-/// Keys the shortcuts don't use return `None`; the caller treats them as
-/// `KeyEvent::Other`, which still disarms a pending leader (like NVDA/JAWS: an
-/// unbound key after Insert cancels it).
-fn key_to_event(key: Key) -> Option<KeyEvent> {
-    Some(match key {
-        Key::Insert | Key::CapsLock => KeyEvent::Leader,
-        Key::ArrowDown => KeyEvent::ArrowDown,
-        Key::F4 => KeyEvent::F4,
-        Key::F7 => KeyEvent::F7,
-        Key::Escape => KeyEvent::Escape,
-        Key::Space => KeyEvent::Space,
-        // The letters used by the leader commands and quick keys. They are
-        // named variants on `Key`, so they must be listed before the generic
-        // fallback below.
-        Key::T => KeyEvent::Letter('t'),
-        Key::B => KeyEvent::Letter('b'),
-        Key::S => KeyEvent::Letter('s'),
-        Key::H => KeyEvent::Letter('h'),
-        Key::K => KeyEvent::Letter('k'),
-        Key::F => KeyEvent::Letter('f'),
+/// Keys the shortcuts don't use return `None`, which does NOT disarm a pending
+/// leader any more (the state machine resets on any unbound key), but keeps
+/// ordinary typing out of the dispatcher.
+fn key_to_event_with(key: Key, modifiers: egui::Modifiers) -> Option<KeyEvent> {
+    use crate::lens::Key as Lk;
+    // Cmd/Super and the "command" modifier are never shortcut prefixes: an
+    // event carrying them is left alone entirely (text editing, OS shortcuts).
+    if modifiers.command && !modifiers.ctrl {
+        return None;
+    }
+    let mods = Mods {
+        shift: modifiers.shift,
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+    };
+    // The leader key itself.
+    if matches!(key, Key::Insert | Key::CapsLock) {
+        return Some(KeyEvent {
+            key: None,
+            mods,
+            leader: true,
+        });
+    }
+    let k = match key {
+        Key::ArrowUp => Lk::Up,
+        Key::ArrowDown => Lk::Down,
+        Key::ArrowLeft => Lk::Left,
+        Key::ArrowRight => Lk::Right,
+        Key::PageUp => Lk::PageUp,
+        Key::PageDown => Lk::PageDown,
+        Key::Home => Lk::Home,
+        Key::End => Lk::End,
+        Key::Tab => Lk::Tab,
+        Key::Space => Lk::Space,
+        Key::Escape => Lk::Escape,
+        Key::Enter => Lk::Enter,
+        Key::Delete => Lk::Delete,
+        Key::F1 => Lk::F(1),
+        Key::F2 => Lk::F(2),
+        Key::F3 => Lk::F(3),
+        Key::F4 => Lk::F(4),
+        Key::F5 => Lk::F(5),
+        Key::F6 => Lk::F(6),
+        Key::F7 => Lk::F(7),
+        Key::F8 => Lk::F(8),
+        Key::F9 => Lk::F(9),
+        Key::F10 => Lk::F(10),
+        Key::F11 => Lk::F(11),
+        Key::F12 => Lk::F(12),
+        // Letters and digits: `Key::A`, `Key::Num0`, ...
+        Key::A => Lk::Char('a'),
+        Key::B => Lk::Char('b'),
+        Key::C => Lk::Char('c'),
+        Key::D => Lk::Char('d'),
+        Key::E => Lk::Char('e'),
+        Key::F => Lk::Char('f'),
+        Key::G => Lk::Char('g'),
+        Key::H => Lk::Char('h'),
+        Key::I => Lk::Char('i'),
+        Key::J => Lk::Char('j'),
+        Key::K => Lk::Char('k'),
+        Key::L => Lk::Char('l'),
+        Key::M => Lk::Char('m'),
+        Key::N => Lk::Char('n'),
+        Key::O => Lk::Char('o'),
+        Key::P => Lk::Char('p'),
+        Key::Q => Lk::Char('q'),
+        Key::R => Lk::Char('r'),
+        Key::S => Lk::Char('s'),
+        Key::T => Lk::Char('t'),
+        Key::U => Lk::Char('u'),
+        Key::V => Lk::Char('v'),
+        Key::W => Lk::Char('w'),
+        Key::X => Lk::Char('x'),
+        Key::Y => Lk::Char('y'),
+        Key::Z => Lk::Char('z'),
+        Key::Num0 => Lk::Char('0'),
+        Key::Num1 => Lk::Char('1'),
+        Key::Num2 => Lk::Char('2'),
+        Key::Num3 => Lk::Char('3'),
+        Key::Num4 => Lk::Char('4'),
+        Key::Num5 => Lk::Char('5'),
+        Key::Num6 => Lk::Char('6'),
+        Key::Num7 => Lk::Char('7'),
+        Key::Num8 => Lk::Char('8'),
+        Key::Num9 => Lk::Char('9'),
         _ => return None,
-    })
+    };
+    Some(KeyEvent::new(mods, Some(k)))
+}
+
+/// Convenience for tests: map a bare egui key (no modifiers).
+#[cfg(test)]
+fn key_to_event(key: Key) -> Option<KeyEvent> {
+    key_to_event_with(key, egui::Modifiers::NONE)
 }
 
 /// The always-on observer loop: capture → hash → (on change) System One
@@ -632,14 +1273,22 @@ fn key_to_event(key: Key) -> Option<KeyEvent> {
 /// so a screen change is picked up within ~300 ms and described immediately —
 /// there is no fixed interval gate. `speech_on` / `auto_read` are read fresh
 /// each pass so the user's toggles apply live.
+///
+/// `cues` is the shared cue player: when a new screen is auto-read the soft
+/// "new screen" tick plays (if `cue_auto_read` is on; the player itself
+/// throttles it to ~one per second, so a scrolling page cannot machine-gun
+/// it).
+#[allow(clippy::too_many_arguments)]
 fn observer_loop(
     cfg: Config,
     verbose: bool,
     tx: &Sender<WorkerMsg>,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    speak_gen: &Arc<Mutex<u64>>,
     cache: &Arc<Mutex<ScreenCache>>,
     auto_read: Arc<AtomicBool>,
     speech_on: Arc<AtomicBool>,
+    cues: &cues::CuePlayer,
     stop: &Arc<AtomicBool>,
     ctx: &Context,
 ) {
@@ -792,11 +1441,29 @@ fn observer_loop(
         }
 
         let _ = tx.send(WorkerMsg::CacheUpdated(screen.summary.clone()));
+        // Let the review cursor follow the screen that was just described.
+        if let Ok(c) = cache.lock() {
+            if let Some(rec) = c.latest() {
+                let _ = tx.send(WorkerMsg::ReviewText(review::review_text(rec)));
+            }
+        }
 
         if auto_read.load(Ordering::SeqCst) && speech_on.load(Ordering::SeqCst) {
             if !screen.summary.trim().is_empty() {
+                // Soft "a new screen was announced" tick (config `cue_auto_read`,
+                // throttled inside the player to ~1 per second).
+                if cfg.cue_auto_read {
+                    cues.play_auto_read_tick(cfg.cue_volume.clamp(0.0, 1.0));
+                }
                 let _ = tx.send(WorkerMsg::Status("speaking…".to_string()));
-                let outcome = speak_with_slot(&screen.summary, verbose, child_slot);
+                let outcome = speak_with_slot(
+                    &screen.summary,
+                    verbose,
+                    tts::effective_rate(cfg.speech_rate),
+                    current_speech_gen(speak_gen),
+                    child_slot,
+                    speak_gen,
+                );
                 let _ = tx.send(WorkerMsg::Done {
                     status: format!(
                         "read: {}",
@@ -821,21 +1488,49 @@ fn observer_loop(
 
 /// Run one job on the worker thread. Returns the final status line (and an
 /// optional warning), or an error.
+#[allow(clippy::too_many_arguments)]
 fn run_job(
     job: &Job,
     cfg: &Config,
     verbose: bool,
     speak: bool,
+    rate: u32,
+    gen: u64,
     tx: &Sender<WorkerMsg>,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    speak_gen: &Arc<Mutex<u64>>,
     status: &dyn Fn(String),
 ) -> anyhow::Result<(String, Option<String>)> {
+    let send = |msg: WorkerMsg| {
+        let _ = tx.send(WorkerMsg::JobMsg {
+            gen,
+            msg: Box::new(msg),
+        });
+    };
     let description = match job {
         Job::Mock => {
             if verbose {
                 eprintln!("[verbose] gui: mock mode");
             }
             MOCK_DESCRIPTION.to_string()
+        }
+        Job::SpeakText(text) => {
+            // Nothing to compute: just speak it. No Description message is sent
+            // (the UI already shows the same text).
+            if !speak {
+                return Ok((format!("{}: finished (speech off)", job.label()), None));
+            }
+            status("speaking…".to_string());
+            let outcome = speak_with_slot(text, verbose, rate, gen, child_slot, speak_gen);
+            let line = match outcome.warning {
+                Some(w) => format!("{}: {w}", job.label()),
+                None => format!(
+                    "{}: spoke via {}",
+                    job.label(),
+                    outcome.engine.unwrap_or_else(|| "tts".to_string())
+                ),
+            };
+            return Ok((line, None));
         }
         Job::Lens(lens) => {
             let cfg = &lens.config_for(cfg);
@@ -872,7 +1567,7 @@ fn run_job(
         }
     };
 
-    let _ = tx.send(WorkerMsg::Description(description.clone()));
+    send(WorkerMsg::Description(description.clone()));
 
     if !speak {
         return Ok((
@@ -882,7 +1577,7 @@ fn run_job(
     }
 
     status(format!("{}: speaking…", job.label()));
-    let outcome = speak_with_slot(&description, verbose, child_slot);
+    let outcome = speak_with_slot(&description, verbose, rate, gen, child_slot, speak_gen);
     let (status_line, warning) = if outcome.spoke {
         (
             format!(
@@ -902,6 +1597,48 @@ fn run_job(
     Ok((status_line, warning))
 }
 
+/// Kill a speech child process and reap it (best effort). Never called while
+/// the speech-slot mutex is held.
+fn kill_child(mut child: std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Bump the speech generation (invalidates speech that has not started yet).
+fn bump_speech_gen(gen: &Arc<Mutex<u64>>) {
+    if let Ok(mut g) = gen.lock() {
+        *g = g.wrapping_add(1);
+    }
+}
+
+/// Is the speech generation still `want` (no stop/pre-empt since)?
+fn speech_gen_ok(gen: &Arc<Mutex<u64>>, want: u64) -> bool {
+    match gen.lock() {
+        Ok(g) => *g == want,
+        Err(_) => false,
+    }
+}
+
+/// The current speech generation.
+fn current_speech_gen(gen: &Arc<Mutex<u64>>) -> u64 {
+    match gen.lock() {
+        Ok(g) => *g,
+        Err(_) => 0,
+    }
+}
+
+/// Kill whatever child process is currently in the speech slot (used before a
+/// new job starts, so two voices never overlap).
+fn kill_slot(slot: &Arc<Mutex<Option<std::process::Child>>>) {
+    let child = match slot.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => return,
+    };
+    if let Some(child) = child {
+        kill_child(child);
+    }
+}
+
 /// Waits for the speech child that was published into `slot`, **without ever
 /// holding the slot mutex across the wait** — otherwise the UI thread's
 /// "Stop Speaking" button (`App::stop_speaking`) would block on the mutex
@@ -914,12 +1651,26 @@ fn run_job(
 /// "speech stopped" instead of an engine exit status.
 fn wait_or_stop(
     slot: &Arc<Mutex<Option<std::process::Child>>>,
+    speak_gen: &Arc<Mutex<u64>>,
+    want_gen: u64,
     child: std::process::Child,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     {
+        // Publish and re-check the generation under the same lock: if a
+        // pre-empt happened before this point, the child is refused here (and
+        // killed by the caller) rather than winning a race with the stopper.
         let mut guard = slot.lock().map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::Other, "speech slot poisoned")
         })?;
+        let gen = speak_gen
+            .lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "speech gen poisoned"))?;
+        if *gen != want_gen {
+            drop(gen);
+            drop(guard);
+            return Ok(None);
+        }
+        drop(gen);
         *guard = Some(child);
     }
     loop {
@@ -955,7 +1706,10 @@ fn wait_or_stop(
 fn speak_with_slot(
     text: &str,
     verbose: bool,
+    rate: u32,
+    _gen: u64,
     slot: &Arc<Mutex<Option<std::process::Child>>>,
+    speak_gen: &Arc<Mutex<u64>>,
 ) -> tts::SpeakOutcome {
     let text = text.trim();
     if text.is_empty() {
@@ -966,7 +1720,17 @@ fn speak_with_slot(
         };
     }
 
-    let Some(engine) = tts::detect() else {
+    // A stop/pre-empt happened while the text was being produced: do not
+    // start speaking stale text at all.
+    if !speech_gen_ok(speak_gen, _gen) {
+        return tts::SpeakOutcome {
+            engine: None,
+            spoke: false,
+            warning: Some("speech stopped".into()),
+        };
+    }
+
+    let Some(engine) = tts::detect_at(rate) else {
         return tts::SpeakOutcome {
             engine: None,
             spoke: false,
@@ -993,7 +1757,14 @@ fn speak_with_slot(
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
         }
-        "say" | "spd-say" => {
+        "say" => {
+            // macOS: `say -r <wpm> <text>` — the rate comes from the config
+            // (Leader+Space,R cycles it).
+            cmd.args(&tts::say_rate_args(rate)).arg(text);
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+        "spd-say" => {
             cmd.args(&engine.args).arg(text);
             cmd.stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
@@ -1018,6 +1789,16 @@ fn speak_with_slot(
         }
     }
 
+    // Re-check right before spawning: a pre-empt may have arrived while the
+    // arguments were built.
+    if !speech_gen_ok(speak_gen, _gen) {
+        return tts::SpeakOutcome {
+            engine: Some(engine.name),
+            spoke: false,
+            warning: Some("speech stopped".into()),
+        };
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1039,10 +1820,11 @@ fn speak_with_slot(
     // Wait for the child through the shared slot: `wait_or_stop` publishes the
     // child, polls `try_wait` in slices, and drops the mutex between slices so
     // the UI thread's "Stop Speaking" can take and kill it at any moment.
-    let status = match wait_or_stop(slot, child) {
+    let status = match wait_or_stop(slot, speak_gen, _gen, child) {
         Ok(Some(st)) => st,
         Ok(None) => {
-            // The stopper took the child and killed it.
+            // Either a pre-empt fired before the publish (the child was never
+            // stored) or the stopper took it out and killed it.
             return tts::SpeakOutcome {
                 engine: Some(engine.name),
                 spoke: false,
@@ -1094,6 +1876,54 @@ pub fn lens_text(lens: &Lens, r: &ScreenRecord) -> String {
         Lens::Buttons => join_list(r.buttons.clone()),
         Lens::Fields => join_list(r.fields.clone()),
         Lens::Tables => join_list(r.tables.clone()),
+        Lens::EditFields => {
+            // Best effort: the editable fields are the form fields AX/VLM saw.
+            let edit: Vec<String> = r
+                .fields
+                .iter()
+                .filter(|f| {
+                    let l = f.to_ascii_lowercase();
+                    l.contains("text") || l.contains("edit") || l.contains("input")
+                        || l.contains("search") || l.contains("combo")
+                })
+                .cloned()
+                .collect();
+            if edit.is_empty() {
+                join_list(r.fields.clone())
+            } else {
+                join_list(edit)
+            }
+        }
+        Lens::Graphic => {
+            let g: Vec<String> = r
+                .tables
+                .iter()
+                .filter(|t| t.to_ascii_lowercase().contains("image") || t.to_ascii_lowercase().contains("graphic"))
+                .cloned()
+                .collect();
+            join_list(g)
+        }
+        Lens::Lists => {
+            let l: Vec<String> = r
+                .headings
+                .iter()
+                .filter(|h| h.to_ascii_lowercase().contains("list"))
+                .cloned()
+                .collect();
+            join_list(l)
+        }
+        // The active item: the first focused-looking element the record has.
+        Lens::ActiveItem => {
+            let mut parts = Vec::new();
+            parts.extend(r.fields.iter().take(1).cloned());
+            parts.extend(r.buttons.iter().take(1).cloned());
+            parts.extend(r.links.iter().take(1).cloned());
+            if parts.is_empty() {
+                "(none on this screen)".to_string()
+            } else {
+                parts.join("; ")
+            }
+        }
     }
 }
 
@@ -1105,23 +1935,6 @@ fn join_list(items: Vec<String>) -> String {
         items.join("; ")
     }
 }
-
-/// Text table of the leader-key bindings shown in the GUI panel.
-const SHORTCUT_ROWS: &[(&str, &str)] = &[
-    ("Insert / Caps Lock + ↓", "Say all — describe the primary screen"),
-    ("Insert / Caps Lock + T", "Window title — just the title / title bar"),
-    ("Insert / Caps Lock + F7", "Elements list — links and buttons"),
-    ("Insert / Caps Lock + B", "Read window — describe the active window"),
-    ("Insert / Caps Lock + S", "Toggle speech on/off"),
-    ("Insert / Caps Lock + F4", "Quit the app"),
-    ("Insert / Caps Lock + Space", "Toggle quick-key mode"),
-    ("Quick-key H", "Headings"),
-    ("Quick-key K", "Links"),
-    ("Quick-key B", "Buttons"),
-    ("Quick-key F", "Form fields"),
-    ("Quick-key T", "Tables"),
-    ("Quick-key Escape", "Leave quick-key mode"),
-];
 
 impl eframe::App for App {
     /// Called before each `ui` pass (also while the window is hidden).
@@ -1270,11 +2083,13 @@ impl eframe::App for App {
                     })
                     .clicked()
                 {
-                    self.auto_read.store(!auto, Ordering::SeqCst);
-                    self.status = if auto {
-                        "auto-read off: new screens are cached silently".to_string()
-                    } else {
+                    let now = !auto;
+                    self.auto_read.store(now, Ordering::SeqCst);
+                    self.cue_auto_read(now);
+                    self.status = if now {
                         "auto-read on: new screens are spoken".to_string()
+                    } else {
+                        "auto-read off: new screens are cached silently".to_string()
                     };
                 }
                 let cache_line = match self.cache.lock() {
@@ -1382,26 +2197,75 @@ impl eframe::App for App {
             });
         }
 
-        // Collapsible keyboard-shortcut reference.
+        // Collapsible keyboard-shortcut reference + editor, generated from the
+        // effective binding map (never a hard-coded duplicate).
         Panel::top("lsr_shortcuts").show(ui, |ui| {
             CollapsingHeader::new("Keyboard shortcuts")
-                .default_open(false)
+                .default_open(self.open_shortcuts)
                 .show(ui, |ui| {
-                    Grid::new("shortcut_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 4.0])
-                        .striped(true)
+                    ScrollArea::vertical()
+                        .max_height(280.0)
                         .show(ui, |ui| {
-                            for (key, what) in SHORTCUT_ROWS {
-                                ui.monospace(*key);
-                                ui.label(*what);
-                                ui.end_row();
-                            }
+                            Grid::new("shortcut_grid")
+                                .num_columns(3)
+                                .spacing([12.0, 4.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Action").strong());
+                                    ui.label(RichText::new("Chord").strong());
+                                    ui.label(RichText::new("Does").strong());
+                                    ui.end_row();
+                                    for (action, chord_text) in &mut self.chord_edits {
+                                        ui.label(action.name());
+                                        ui.add(
+                                            TextEdit::singleline(chord_text)
+                                                .desired_width(170.0)
+                                                .hint_text("e.g. Leader+Down"),
+                                        );
+                                        ui.label(action.description());
+                                        ui.end_row();
+                                    }
+                                });
                         });
+
+                    // Apply / save.
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            self.apply_chord_edits();
+                            self.status = if self.chord_errors.is_empty() {
+                                "keybinds applied".to_string()
+                            } else {
+                                format!("{} chord(s) did not parse", self.chord_errors.len())
+                            };
+                        }
+                        if ui.button("Save config.toml").clicked() {
+                            self.apply_chord_edits();
+                            self.save_config();
+                            self.status = self.save_status.clone();
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Chords are case-insensitive. Leader = Insert or Caps Lock; \
+                                 layered commands look like Leader+Space,R.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    });
+                    if !self.chord_errors.is_empty() {
+                        for e in &self.chord_errors {
+                            ui.label(
+                                RichText::new(format!("⚠ {e}"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(255, 140, 60)),
+                            );
+                        }
+                    }
                     ui.label(
                         RichText::new(
-                            "The leader key expires after 2 seconds. Shortcuts are ignored \
-                             while a text field has focus.",
+                            "The leader key expires after 2 seconds; Leader+Space opens the \
+                             layered commands. Shortcuts are ignored while a text field has \
+                             focus. Bare Ctrl stops speech.",
                         )
                         .small()
                         .weak(),
@@ -1471,25 +2335,219 @@ pub fn run_gui(cfg: Config, verbose: bool) -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    fn ev(key: egui::Key) -> KeyEvent {
+        key_to_event(key).expect("key should map")
+    }
+
     #[test]
-    fn key_mapping_covers_shortcuts() {
-        assert_eq!(key_to_event(Key::Insert), Some(KeyEvent::Leader));
-        assert_eq!(key_to_event(Key::CapsLock), Some(KeyEvent::Leader));
-        assert_eq!(key_to_event(Key::ArrowDown), Some(KeyEvent::ArrowDown));
-        assert_eq!(key_to_event(Key::F7), Some(KeyEvent::F7));
-        assert_eq!(key_to_event(Key::F4), Some(KeyEvent::F4));
-        assert_eq!(key_to_event(Key::Space), Some(KeyEvent::Space));
-        assert_eq!(key_to_event(Key::Escape), Some(KeyEvent::Escape));
-        for (k, c) in [
-            (Key::T, 't'),
-            (Key::B, 'b'),
-            (Key::S, 's'),
-            (Key::H, 'h'),
-            (Key::K, 'k'),
-            (Key::F, 'f'),
+    fn key_mapping_covers_every_shortcut_key() {
+        assert_eq!(
+            ev(Key::Insert),
+            KeyEvent {
+                key: None,
+                mods: Mods::NONE,
+                leader: true
+            }
+        );
+        assert_eq!(
+            ev(Key::CapsLock),
+            KeyEvent {
+                key: None,
+                mods: Mods::NONE,
+                leader: true
+            }
+        );
+        for (k, want) in [
+            (Key::ArrowDown, crate::lens::Key::Down),
+            (Key::ArrowUp, crate::lens::Key::Up),
+            (Key::ArrowLeft, crate::lens::Key::Left),
+            (Key::ArrowRight, crate::lens::Key::Right),
+            (Key::PageUp, crate::lens::Key::PageUp),
+            (Key::PageDown, crate::lens::Key::PageDown),
+            (Key::Home, crate::lens::Key::Home),
+            (Key::End, crate::lens::Key::End),
+            (Key::Tab, crate::lens::Key::Tab),
+            (Key::Space, crate::lens::Key::Space),
+            (Key::Escape, crate::lens::Key::Escape),
+            (Key::Enter, crate::lens::Key::Enter),
+            (Key::Delete, crate::lens::Key::Delete),
+            (Key::F1, crate::lens::Key::F(1)),
+            (Key::F2, crate::lens::Key::F(2)),
+            (Key::F4, crate::lens::Key::F(4)),
+            (Key::F6, crate::lens::Key::F(6)),
+            (Key::F7, crate::lens::Key::F(7)),
+            (Key::T, crate::lens::Key::Char('t')),
+            (Key::Q, crate::lens::Key::Char('q')),
+            (Key::Num6, crate::lens::Key::Char('6')),
         ] {
-            assert_eq!(key_to_event(k), Some(KeyEvent::Letter(c)));
+            assert_eq!(ev(k), KeyEvent::new(Mods::NONE, Some(want)), "{k:?}");
         }
-        assert_eq!(key_to_event(Key::Z), None);
+        assert_eq!(key_to_event(Key::Z), Some(KeyEvent::letter('z')));
+    }
+
+    #[test]
+    fn modifiers_are_carried_from_egui() {
+        let ctrl_home = key_to_event_with(
+            Key::Home,
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(ctrl_home, KeyEvent::new(Mods { ctrl: true, ..Mods::NONE }, Some(crate::lens::Key::Home)));
+
+        let shift_h = key_to_event_with(
+            Key::H,
+            egui::Modifiers {
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(shift_h, KeyEvent::shift('h'));
+
+        // A Cmd (Super) chord is not a shortcut prefix at all.
+        assert_eq!(
+            key_to_event_with(
+                Key::T,
+                egui::Modifiers {
+                    command: true,
+                    ..egui::Modifiers::NONE
+                }
+            ),
+            None
+        );
+        // ...but Ctrl+C is reported (the state machine ignores unbound chords).
+        assert!(key_to_event_with(
+            Key::C,
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            }
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn layered_help_text_is_generated_from_bindings() {
+        let bindings = BindingSet::default();
+        let help = layered_help_text(&bindings);
+        assert!(help.contains("Leader plus Space, then"));
+        assert!(help.contains("R: Change the speech rate"));
+        assert!(help.contains("P: Settings center"));
+        // A set with every layered action re-bound to plain chords has no layer
+        // at all, and the help text says so.
+        let pairs: Vec<(String, String)> = Action::ALL
+            .iter()
+            .map(|a| (a.name().to_string(), "Leader+F12".to_string()))
+            .collect();
+        let none = BindingSet::from_pairs(&pairs);
+        assert!(layered_help_text(&none).contains("no layered commands"));
+    }
+
+    #[test]
+    fn short_clips_long_text() {
+        assert_eq!(short("hi", 10), "hi");
+        assert_eq!(short("hello world", 5), "hello…");
+        assert!(short("a\nb", 10).contains(' '));
+    }
+
+    #[test]
+    fn lens_text_covers_the_reader_lenses() {
+        let mut r = ScreenRecord::default();
+        r.title = "Inbox".into();
+        r.summary = "An inbox.".into();
+        r.headings = vec!["Messages".into()];
+        r.links = vec!["Open".into()];
+        r.buttons = vec!["Send".into()];
+        r.fields = vec!["Search text box".into()];
+        r.tables = vec!["Column A | Column B".into()];
+        assert_eq!(lens_text(&Lens::SayAll, &r), "An inbox.");
+        assert_eq!(lens_text(&Lens::WindowTitle, &r), "Inbox");
+        assert_eq!(lens_text(&Lens::Links, &r), "Open");
+        assert_eq!(lens_text(&Lens::EditFields, &r), "Search text box");
+        assert_eq!(lens_text(&Lens::ActiveItem, &r), "Search text box; Send; Open");
+    }
+
+    #[test]
+    fn review_step_walks_the_cached_text() {
+        let mut c = ReviewCursor::new();
+        c.set_text("First line. Second line.\nThird line here.");
+        assert_eq!(
+            review_step(&mut c, ReviewMove::NextWord).0.as_deref(),
+            Some("First")
+        );
+        // The cursor is now right after "First": the next character is a space.
+        assert_eq!(
+            review_step(&mut c, ReviewMove::NextChar).0.as_deref(),
+            Some(" ")
+        );
+        // Boundary-based movement: the sentence ends at the next '.', from a
+        // mid-sentence cursor the rest of the sentence is read.
+        assert_eq!(
+            review_step(&mut c, ReviewMove::NextSentence).0.as_deref(),
+            Some("line.")
+        );
+        assert_eq!(
+            review_step(&mut c, ReviewMove::CurrentLine).0.as_deref(),
+            Some("First line. Second line.")
+        );
+        assert_eq!(
+            review_step(&mut c, ReviewMove::Bottom).0.as_deref(),
+            Some("Third line here.")
+        );
+        assert_eq!(
+            review_step(&mut c, ReviewMove::Top).0.as_deref(),
+            Some("First line. Second line.")
+        );
+        // One "paragraph" (text separated by blank lines) here is the whole
+        // document, so the forward step returns everything from the cursor.
+        assert_eq!(
+            review_step(&mut c, ReviewMove::NextParagraph).0.as_deref(),
+            Some("First line. Second line.\nThird line here.")
+        );
+        // A position label is always produced.
+        let (_, pos) = review_step(&mut c, ReviewMove::CurrentLine);
+        assert!(pos.starts_with("char ") && pos.contains(" of "));
+    }
+
+    #[test]
+    fn toggle_cues_follow_the_state_and_can_be_switched_off() {
+        // on -> XxxOn, off -> XxxOff for every pair the GUI flips.
+        assert_eq!(cues::for_toggle(true, cues::SPEECH_ON, cues::SPEECH_OFF), cues::SPEECH_ON);
+        assert_eq!(cues::for_toggle(false, cues::SPEECH_ON, cues::SPEECH_OFF), cues::SPEECH_OFF);
+        assert_eq!(
+            cues::for_toggle(true, cues::QUICK_KEYS_ON, cues::QUICK_KEYS_OFF),
+            cues::QUICK_KEYS_ON
+        );
+        assert_eq!(
+            cues::for_toggle(false, cues::QUICK_KEYS_ON, cues::QUICK_KEYS_OFF),
+            cues::QUICK_KEYS_OFF
+        );
+        assert_eq!(
+            cues::for_toggle(true, cues::AUTO_READ_ON, cues::AUTO_READ_OFF),
+            cues::AUTO_READ_ON
+        );
+        assert_eq!(
+            cues::for_toggle(false, cues::AUTO_READ_ON, cues::AUTO_READ_OFF),
+            cues::AUTO_READ_OFF
+        );
+        // `cues = false` suppresses playback: the App's cue methods gate on
+        // `cfg.cues` before touching the player. A disabled player never
+        // spawns anything and reports no tick accepted.
+        let silent = cues::CuePlayer::new(false, true);
+        assert!(!silent.play_auto_read_tick(0.35));
+        silent.play(cues::SPEECH_OFF, 0.35); // no player thread, no panic
+    }
+
+    #[test]
+    fn speech_generation_markers_detect_a_pre_empt() {
+        let g = Arc::new(Mutex::new(0u64));
+        assert!(speech_gen_ok(&g, 0));
+        bump_speech_gen(&g);
+        assert!(!speech_gen_ok(&g, 0));
+        assert!(speech_gen_ok(&g, 1));
+        assert_eq!(current_speech_gen(&g), 1);
     }
 }

@@ -5,14 +5,16 @@ mod accessibility;
 mod ax_tree;
 mod capture;
 mod config;
+mod cues;
 mod daemon;
 mod globalkeys;
-#[cfg(target_os = "macos")]
 mod macos_keys;
 #[cfg(feature = "gui")]
 mod gui;
+mod keybinds;
 mod lens;
 mod models;
+mod review;
 mod screen_cache;
 mod screenshare;
 mod structured;
@@ -59,6 +61,16 @@ struct Cli {
     /// Print the effective configuration and exit.
     #[arg(long)]
     list_config: bool,
+
+    /// Print the effective keybindings (action -> chord) and any chords that
+    /// failed to parse, then exit.
+    #[arg(long)]
+    keybinds: bool,
+
+    /// Print the audible cue set (name, meaning, tone steps) that the app
+    /// plays for state toggles and exit.
+    #[arg(long = "cues")]
+    show_cues: bool,
 
     /// Dump the native accessibility tree (macOS AXUIElement) of the
     /// frontmost window as JSON and exit. This is the screen-reader path that
@@ -130,6 +142,11 @@ fn real_main() -> Result<()> {
 
     let (cfg, used_path) = Config::load(cli.config.as_ref())?;
 
+    if cli.show_cues {
+        print_cues();
+        return Ok(());
+    }
+
     if cli.list_config {
         println!("# effective configuration");
         println!(
@@ -139,7 +156,11 @@ fn real_main() -> Result<()> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(defaults; no config file found)".to_string())
         );
-        println!("# env overrides: LSR_BASE_URL, LSR_MODEL, LSR_API_KEY, LSR_PROMPT");
+        println!(
+            "# env overrides: LSR_BASE_URL, LSR_MODEL, LSR_API_KEY, LSR_PROMPT, \
+             LSR_SPEECH_RATE, LSR_KEYBINDS, LSR_CUES, LSR_CUE_VOLUME, \
+             LSR_CUE_AUTO_READ"
+        );
         print!("{}", cfg.render());
         println!("# tts engine: {}", tts::engine_summary());
         println!("# capture backend: {}", capture_backend());
@@ -147,7 +168,12 @@ fn real_main() -> Result<()> {
         println!("# global keybinds: {}", globalkeys::status_summary());
         println!("# accessibility permission: {}", accessibility::status_summary());
         println!("# native accessibility tree: {}", ax_tree::status_summary());
+        println!("# cues: {}", cues::status_summary());
         return Ok(());
+    }
+
+    if cli.keybinds {
+        return print_keybinds(&cfg);
     }
 
     if cli.ax {
@@ -166,6 +192,8 @@ fn real_main() -> Result<()> {
     }
 
     if cli.once || cli.image.is_some() || cli.mock {
+        // Cues are a silent no-op in mock mode.
+        cues::set_mock_mode(cli.mock);
         return run_pipeline(&cfg, cli.image.as_deref(), cli.mock, cli.verbose);
     }
 
@@ -179,6 +207,7 @@ fn real_main() -> Result<()> {
             || cli.live.is_some()
             || cli.ax;
         if cli.gui || !cli_action {
+            cues::set_mock_mode(cli.mock);
             return gui::run_gui(cfg, cli.verbose)
                 .map_err(|e| anyhow::anyhow!("launching the desktop GUI: {e}"));
         }
@@ -189,6 +218,56 @@ fn real_main() -> Result<()> {
     let mut cmd = Cli::command();
     cmd.print_help().ok();
     println!();
+    Ok(())
+}
+
+/// `--cues`: print the audible cue set — the tone pattern played for each
+/// state toggle — and exit 0.
+fn print_cues() {
+    println!("# audible cues (synthesised tones; no asset files)");
+    println!("# rising = ON, falling = OFF; all mono 44.1 kHz 16-bit PCM, peak 0.25 * cue_volume");
+    for c in cues::CUES.iter() {
+        let steps: Vec<String> = c
+            .steps
+            .iter()
+            .map(|s| format!("{:.0} Hz {} ms x{:.2}", s.freq, s.ms, s.gain))
+            .collect();
+        println!(
+            "{:<16} = {}  # {} ({} ms)",
+            c.name,
+            steps.join(" -> "),
+            c.meaning,
+            c.total_ms()
+        );
+    }
+    println!("# player: {}", cues::status_summary());
+    println!("# new-screen tick: throttled to one per {} ms", cues::AUTO_READ_TICK_MIN_MS);
+}
+
+/// `--keybinds`: print the effective action -> chord table and any parse
+/// errors, then exit 0.
+fn print_keybinds(cfg: &Config) -> Result<()> {
+    let set = cfg.bindings();
+    println!("# effective keybinds (action = chord) — leader is Insert / Caps Lock");
+    for (chord, action, what) in set.rows() {
+        println!("{:<20} = {:<24} # {}", action.name(), chord, what);
+    }
+    println!("# quick keys (only while quick-key mode is on)");
+    for (ev, action) in set.quick() {
+        println!(
+            "#   {:<14} = {:<20} # {}",
+            keybinds::render_step(*ev),
+            action.name(),
+            action.description()
+        );
+    }
+    if !set.errors().is_empty() {
+        println!("# {} chord(s) failed to parse (the default is used for those):", set.errors().len());
+        for e in set.errors() {
+            println!("#   {}", e);
+        }
+    }
+    println!("# speech rate: {} wpm", cfg.speech_rate);
     Ok(())
 }
 

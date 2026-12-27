@@ -3,3 +3,5 @@
 *.wav
 *.aiff
 .DS_Store
+
+.sessions/

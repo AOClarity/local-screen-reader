@@ -2,7 +2,11 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use crate::keybinds::{default_chord, BindingSet};
+use crate::lens::Action;
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 pub const DEFAULT_MODEL: &str = "gemma-3n";
@@ -15,6 +19,17 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// the reader still caches and speaks.
 pub const DEFAULT_DECISION_URL: &str = "http://127.0.0.1:8092";
 pub const DEFAULT_DECISION_TIMEOUT_SECS: u64 = 5;
+/// macOS `say` rate in words per minute (its own default is ~175).
+pub const DEFAULT_SPEECH_RATE: u32 = 175;
+/// The rates cycled by the speech-rate commands: clear, stepwise values.
+pub const SPEECH_RATES: [u32; 5] = [100, 150, 175, 220, 300];
+/// Audible toggle cues (earcons) on/off by default.
+pub const DEFAULT_CUES: bool = true;
+/// Cue master volume: scales the synthesised PCM peak (which is already only
+/// 0.25 of full scale).
+pub const DEFAULT_CUE_VOLUME: f32 = 0.35;
+/// The soft tick when the observer auto-reads a new screen.
+pub const DEFAULT_CUE_AUTO_READ: bool = true;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -55,6 +70,24 @@ pub struct Config {
     /// when `base_url` points at an Ollama server and you want thinking off.
     #[serde(default = "default_api")]
     pub api: String,
+    /// Speaking rate in words per minute (`say -r <wpm>` on macOS).
+    #[serde(default = "default_speech_rate")]
+    pub speech_rate: u32,
+    /// Per-action keybindings (`[keybinds]`): action name -> chord string.
+    /// Missing entries keep their default chord; an invalid chord falls back to
+    /// the default and is reported by `--keybinds` and the GUI.
+    #[serde(default = "default_keybinds")]
+    pub keybinds: BTreeMap<String, String>,
+    /// Audible cues for state toggles (speech on/off, quick keys, auto-read).
+    /// Master switch; `LSR_CUES=0` sets it.
+    #[serde(default = "default_cues")]
+    pub cues: bool,
+    /// Cue volume 0.0..=1.0 (clamped): scales the synthesised PCM peak.
+    #[serde(default = "default_cue_volume")]
+    pub cue_volume: f32,
+    /// Play the soft tick when the observer auto-reads a new screen.
+    #[serde(default = "default_cue_auto_read")]
+    pub cue_auto_read: bool,
 }
 
 fn default_disable_thinking() -> bool {
@@ -63,6 +96,42 @@ fn default_disable_thinking() -> bool {
 
 fn default_api() -> String {
     "openai".to_string()
+}
+
+fn default_speech_rate() -> u32 {
+    DEFAULT_SPEECH_RATE
+}
+
+fn default_cues() -> bool {
+    DEFAULT_CUES
+}
+
+fn default_cue_volume() -> f32 {
+    DEFAULT_CUE_VOLUME
+}
+
+fn default_cue_auto_read() -> bool {
+    DEFAULT_CUE_AUTO_READ
+}
+
+/// Parse a 1/0, true/false, on/off, yes/no env value.
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// The full default `[keybinds]` table: every action name -> its default chord.
+pub fn default_keybinds() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for a in Action::ALL {
+        if let Some(c) = default_chord(*a) {
+            m.insert(a.name().to_string(), c.render());
+        }
+    }
+    m
 }
 
 fn default_decision_url() -> String {
@@ -108,6 +177,11 @@ impl Default for Config {
             decision_timeout_secs: default_decision_timeout_secs(),
             disable_thinking: default_disable_thinking(),
             api: default_api(),
+            speech_rate: default_speech_rate(),
+            keybinds: default_keybinds(),
+            cues: default_cues(),
+            cue_volume: default_cue_volume(),
+            cue_auto_read: default_cue_auto_read(),
         }
     }
 }
@@ -205,6 +279,56 @@ impl Config {
                 self.api = v;
             }
         }
+        if let Ok(v) = std::env::var("LSR_SPEECH_RATE") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    self.speech_rate = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_KEYBINDS") {
+            // "say_all=Leader+Down,window_title=Leader+T" — comma-separated
+            // action=chord pairs, applied on top of the file's table.
+            for pair in v.split(',') {
+                let Some((name, chord)) = pair.split_once('=') else {
+                    continue;
+                };
+                let (name, chord) = (name.trim(), chord.trim());
+                if name.is_empty() || chord.is_empty() {
+                    continue;
+                }
+                self.keybinds
+                    .insert(name.to_string(), chord.to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_CUES") {
+            if let Some(b) = parse_bool(&v) {
+                self.cues = b;
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_CUE_VOLUME") {
+            if let Ok(n) = v.trim().parse::<f32>() {
+                if n.is_finite() {
+                    self.cue_volume = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("LSR_CUE_AUTO_READ") {
+            if let Some(b) = parse_bool(&v) {
+                self.cue_auto_read = b;
+            }
+        }
+    }
+
+    /// The parsed binding set for this config (invalid chords fall back to
+    /// their defaults and are reported through [`BindingSet::errors`]).
+    pub fn bindings(&self) -> BindingSet {
+        let pairs: Vec<(String, String)> = self
+            .keybinds
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        BindingSet::from_pairs(&pairs)
     }
 
     /// Trailing slashes on base_url would produce `//chat/completions`.
@@ -215,6 +339,29 @@ impl Config {
         while self.decision_url.ends_with('/') {
             self.decision_url.pop();
         }
+        // A bad/hostile volume must never produce a clipping or negative PCM
+        // scale.
+        if !self.cue_volume.is_finite() {
+            self.cue_volume = DEFAULT_CUE_VOLUME;
+        }
+        self.cue_volume = self.cue_volume.clamp(0.0, 1.0);
+    }
+
+    /// The `[keybinds]` table as TOML text (used by `--list-config`, the
+    /// sample config and the GUI's Save button).
+    pub fn render_keybinds(&self) -> String {
+        let mut out = String::from("[keybinds]\n");
+        for a in Action::ALL {
+            match self.keybinds.get(a.name()) {
+                Some(chord) => out.push_str(&format!("{} = \"{}\"  # {}\n", a.name(), chord, a.description())),
+                None => {
+                    if let Some(c) = default_chord(*a) {
+                        out.push_str(&format!("{} = \"{}\"  # {}\n", a.name(), c.render(), a.description()))
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Render the effective configuration as TOML for `--list-config`.
@@ -224,8 +371,9 @@ impl Config {
         } else {
             format!("\"<set: {} chars>\"", self.api_key.len())
         };
+        let keybinds = self.render_keybinds();
         format!(
-            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\ndisable_thinking = {}\napi = \"{}\"\n",
+            "base_url = \"{}\"\nmodel = \"{}\"\napi_key = {}\nprompt = \"{}\"\nmax_tokens = {}\ntimeout_secs = {}\nhotkey = \"{}\"\ndecision_url = \"{}\"\ndecision_enabled = {}\ndecision_timeout_secs = {}\ndisable_thinking = {}\napi = \"{}\"\nspeech_rate = {}\ncues = {}\ncue_volume = {}\ncue_auto_read = {}\n\n{}",
             self.base_url,
             self.model,
             masked,
@@ -238,6 +386,11 @@ impl Config {
             self.decision_timeout_secs,
             self.disable_thinking,
             self.api,
+            self.speech_rate,
+            self.cues,
+            self.cue_volume,
+            self.cue_auto_read,
+            keybinds,
         )
     }
 }
@@ -245,6 +398,12 @@ impl Config {
 /// Write a commented sample config to the default location (used by tests/docs).
 #[allow(dead_code)]
 pub fn sample_toml() -> String {
+    let mut kb = String::new();
+    for a in Action::ALL {
+        if let Some(c) = default_chord(*a) {
+            kb.push_str(&format!("{} = \"{}\"  # {}\n", a.name(), c.render(), a.description()));
+        }
+    }
     format!(
         r#"# local-screen-reader configuration
 base_url = "{DEFAULT_BASE_URL}"
@@ -254,6 +413,139 @@ prompt = "{DEFAULT_PROMPT}"
 max_tokens = {DEFAULT_MAX_TOKENS}
 timeout_secs = {DEFAULT_TIMEOUT_SECS}
 hotkey = "CommandOrControl+Alt+D"
-"#
+speech_rate = {DEFAULT_SPEECH_RATE}
+
+# Audible cues: short synthesised tones for state toggles (speech on/off,
+# quick keys on/off, auto-read on/off). `cue_volume` 0.0..=1.0 scales the tone
+# peak (which is already only a quarter of full scale). `cue_auto_read` plays
+# a soft tick when a new screen is auto-read (throttled to ~1/s).
+cues = {DEFAULT_CUES}
+cue_volume = {DEFAULT_CUE_VOLUME}
+cue_auto_read = {DEFAULT_CUE_AUTO_READ}
+
+# Keybinds: action name -> chord. Chords are case-insensitive; the leader key
+# is written "Leader" (matches Insert or Caps Lock). Layered commands look like
+# "Leader+Space,R". A chord that does not parse falls back to its default (see
+# the --keybinds flag).
+[keybinds]
+{kb}"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keybinds_cover_every_action() {
+        let kb = default_keybinds();
+        for a in Action::ALL {
+            let has_default = default_chord(*a).is_some();
+            assert_eq!(kb.contains_key(a.name()), has_default, "{}", a.name());
+        }
+        let set = BindingSet::default();
+        assert!(set.errors().is_empty());
+        assert_eq!(kb.len(), set.len());
+    }
+
+    #[test]
+    fn config_round_trips_through_toml_with_keybinds() {
+        let cfg = Config::default();
+        // The rendered config must re-parse (render() is what Save writes).
+        let text = cfg.render();
+        let back: Config = toml::from_str(&text).expect("rendered config must parse");
+        assert_eq!(back.speech_rate, cfg.speech_rate);
+        assert_eq!(back.keybinds, cfg.keybinds);
+        assert_eq!(back.model, cfg.model);
+        // And the sample config too.
+        let sample: Config = toml::from_str(&sample_toml()).expect("sample config must parse");
+        assert_eq!(sample.speech_rate, DEFAULT_SPEECH_RATE);
+        assert!(sample.keybinds.contains_key("say_all"));
+    }
+
+    #[test]
+    fn speech_rate_env_and_bindings_parse() {
+        let mut cfg = Config::default();
+        cfg.speech_rate = 220;
+        assert_eq!(tts_effective(&cfg), 220);
+        cfg.speech_rate = 0;
+        assert_eq!(tts_effective(&cfg), DEFAULT_SPEECH_RATE);
+    }
+
+    fn tts_effective(cfg: &Config) -> u32 {
+        crate::tts::effective_rate(cfg.speech_rate)
+    }
+
+    #[test]
+    fn overridden_keybind_parses_and_invalid_is_reported() {
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("say_all".to_string(), "Leader+Home".to_string());
+        cfg.keybinds
+            .insert("window_title".to_string(), "Leader+Bogus".to_string());
+        cfg.keybinds
+            .insert("no_such_action".to_string(), "Leader+X".to_string());
+        let set = cfg.bindings();
+        assert_eq!(set.errors().len(), 2);
+        assert_eq!(
+            set.get(Action::SayAll).unwrap().render(),
+            "Leader+Home"
+        );
+        // Invalid chord fell back to the default.
+        assert_eq!(set.get(Action::WindowTitle).unwrap().render(), "Leader+T");
+    }
+
+    #[test]
+    fn cue_settings_have_defaults_clamp_and_parse() {
+        let mut cfg = Config::default();
+        assert!(cfg.cues);
+        assert_eq!(cfg.cue_volume, DEFAULT_CUE_VOLUME);
+        assert!(cfg.cue_auto_read);
+
+        // Out-of-range volumes clamp in normalize() (which load() runs).
+        cfg.cue_volume = 9.0;
+        cfg.normalize();
+        assert_eq!(cfg.cue_volume, 1.0);
+        cfg.cue_volume = -2.0;
+        cfg.normalize();
+        assert_eq!(cfg.cue_volume, 0.0);
+        cfg.cue_volume = f32::NAN;
+        cfg.normalize();
+        assert_eq!(cfg.cue_volume, DEFAULT_CUE_VOLUME);
+
+        // TOML parses the three keys, and the defaults fill in when absent.
+        let doc = toml::from_str::<Config>(
+            "base_url=\"http://x\"\nmodel=\"m\"\ncues=false\ncue_volume=0.5\ncue_auto_read=false\n",
+        )
+        .unwrap();
+        assert!(!doc.cues);
+        assert_eq!(doc.cue_volume, 0.5);
+        assert!(!doc.cue_auto_read);
+        let bare = toml::from_str::<Config>("base_url=\"http://x\"\nmodel=\"m\"\n").unwrap();
+        assert!(bare.cues && bare.cue_auto_read);
+        assert_eq!(bare.cue_volume, DEFAULT_CUE_VOLUME);
+
+        // The rendered config and the sample config both carry them.
+        let rendered = Config::default().render();
+        assert!(rendered.contains("cues = true"), "{rendered}");
+        assert!(rendered.contains("cue_volume = 0.35"), "{rendered}");
+        assert!(rendered.contains("cue_auto_read = true"), "{rendered}");
+        let sample = sample_toml();
+        assert!(sample.contains("cues = true"), "{sample}");
+        assert!(sample.contains("cue_volume = 0.35"), "{sample}");
+        assert!(sample.contains("cue_auto_read = true"), "{sample}");
+
+        // parse_bool accepts the usual spellings.
+        assert_eq!(parse_bool("1"), Some(true));
+        assert_eq!(parse_bool("off"), Some(false));
+        assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn render_contains_a_keybinds_section() {
+        let text = Config::default().render();
+        assert!(text.contains("[keybinds]"), "{text}");
+        assert!(text.contains("say_all = \"Leader+Down\""));
+        assert!(text.contains("speech_rate = 175"));
+    }
 }
