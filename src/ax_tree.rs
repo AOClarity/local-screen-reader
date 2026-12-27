@@ -44,9 +44,9 @@ pub struct AxElement {
     pub role: String,
     /// Best human label: title, else description, else value.
     pub label: String,
-    /// `kAXValueAttribute`, when the element has one (form state).
+    /// `kax("AXValue")`, when the element has one (form state).
     pub value: Option<String>,
-    /// `kAXURLAttribute`, when the element has one (links).
+    /// `kax("AXURL")`, when the element has one (links).
     pub url: Option<String>,
 }
 
@@ -340,17 +340,6 @@ mod mac {
         ) -> i32;
         fn AXUIElementSetMessagingTimeout(element: *mut c_void, timeout_secs: f32) -> i32;
 
-        static kAXPidAttribute: *const c_void;
-        static kAXFocusedWindowAttribute: *const c_void;
-        static kAXFocusedApplicationAttribute: *const c_void;
-        static kAXMainWindowAttribute: *const c_void;
-        static kAXRoleAttribute: *const c_void;
-        static kAXTitleAttribute: *const c_void;
-        static kAXDescriptionAttribute: *const c_void;
-        static kAXValueAttribute: *const c_void;
-        static kAXURLAttribute: *const c_void;
-        static kAXChildrenAttribute: *const c_void;
-        static kAXRowsAttribute: *const c_void;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -361,6 +350,11 @@ mod mac {
         fn CFStringGetTypeID() -> usize;
         fn CFArrayGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            cstr: *const std::os::raw::c_char,
+            encoding: u32,
+        ) -> *mut c_void;
         fn CFStringGetLength(s: *const c_void) -> isize;
         fn CFStringGetCharacters(s: *const c_void, range: CFRange, buf: *mut u16);
         fn CFArrayGetCount(arr: *const c_void) -> isize;
@@ -376,6 +370,29 @@ mod mac {
         length: isize,
     }
 
+    /// Attribute-name CFStrings (`"AXRole"`, `"AXTitle"`, ...), created at
+    /// runtime and memoized. The `kAX*Attribute` symbols are not exported by
+    /// the ApplicationServices stub on modern macOS, so we build the strings
+    /// ourselves instead of linking the constants.
+    fn kax(name: &str) -> *const c_void {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap();
+        if let Some(p) = map.get(name) {
+            return *p as *const c_void;
+        }
+        // SAFETY: CFStringCreateWithCString with a valid NUL-terminated UTF-8
+        // C string never dereferences beyond it.
+        let p = unsafe {
+            let cstr = std::ffi::CString::new(name).expect("attribute name");
+            CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), 0x0800_0100)
+        };
+        map.insert(name.to_string(), p as usize);
+        p
+    }
+
     /// Owned CFTypeRef: released on drop.
     struct CfRef(*mut c_void);
 
@@ -389,7 +406,7 @@ mod mac {
             }
         }
 
-        fn is(&self, type_id: fn() -> usize) -> bool {
+        fn is(&self, type_id: unsafe extern "C" fn() -> usize) -> bool {
             // SAFETY: `self.0` is a live CF object; CFGetTypeID accepts any.
             unsafe { CFGetTypeID(self.0) == type_id() }
         }
@@ -436,7 +453,7 @@ mod mac {
         if err != K_AX_ERROR_SUCCESS || value.is_null() {
             return None;
         }
-        let owned = CfRef(value)?;
+        let owned = CfRef::new(value)?;
         if !owned.is(CFStringGetTypeID) {
             return None;
         }
@@ -453,7 +470,7 @@ mod mac {
         if err != K_AX_ERROR_SUCCESS || value.is_null() {
             return None;
         }
-        let owned = CfRef(value)?;
+        let owned = CfRef::new(value)?;
         if !owned.is(CFNumberGetTypeID) {
             return None;
         }
@@ -475,7 +492,7 @@ mod mac {
     /// SAFETY: `element` must be a valid AXUIElementRef.
     unsafe fn children_of(element: *mut c_void) -> Vec<CfRef> {
         let mut value: *mut c_void = std::ptr::null_mut();
-        let err = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &mut value);
+        let err = AXUIElementCopyAttributeValue(element, kax("AXChildren"), &mut value);
         if err != K_AX_ERROR_SUCCESS || value.is_null() {
             return Vec::new();
         }
@@ -506,7 +523,7 @@ mod mac {
     /// SAFETY: `element` must be a valid AXUIElementRef.
     unsafe fn row_count(element: *mut c_void) -> Option<usize> {
         let mut value: *mut c_void = std::ptr::null_mut();
-        let err = AXUIElementCopyAttributeValue(element, kAXRowsAttribute, &mut value);
+        let err = AXUIElementCopyAttributeValue(element, kax("AXRows"), &mut value);
         if err != K_AX_ERROR_SUCCESS || value.is_null() {
             return None;
         }
@@ -526,11 +543,11 @@ mod mac {
     ///
     /// SAFETY: `element` must be a valid AXUIElementRef.
     unsafe fn read_node(element: *mut c_void) -> (String, String, String, String, String) {
-        let role = copy_string_attr(element, kAXRoleAttribute).unwrap_or_default();
-        let title = copy_string_attr(element, kAXTitleAttribute).unwrap_or_default();
-        let description = copy_string_attr(element, kAXDescriptionAttribute).unwrap_or_default();
-        let value = copy_string_attr(element, kAXValueAttribute).unwrap_or_default();
-        let url = copy_string_attr(element, kAXURLAttribute).unwrap_or_default();
+        let role = copy_string_attr(element, kax("AXRole")).unwrap_or_default();
+        let title = copy_string_attr(element, kax("AXTitle")).unwrap_or_default();
+        let description = copy_string_attr(element, kax("AXDescription")).unwrap_or_default();
+        let value = copy_string_attr(element, kax("AXValue")).unwrap_or_default();
+        let url = copy_string_attr(element, kax("AXURL")).unwrap_or_default();
         (role, title, description, value, url)
     }
 
@@ -581,12 +598,12 @@ mod mac {
         }
     }
 
-    /// The focused window's title, from `kAXTitleAttribute` (a text field, or
+    /// The focused window's title, from `kax("AXTitle")` (a text field, or
     /// a document proxy, exposes it as the value instead).
     ///
     /// SAFETY: `window` must be a valid AXUIElementRef.
     unsafe fn window_title(window: *mut c_void) -> String {
-        copy_string_attr(window, kAXTitleAttribute).unwrap_or_default()
+        copy_string_attr(window, kax("AXTitle")).unwrap_or_default()
     }
 
     /// The application's own name, from `AXTitle` of its application element
@@ -601,7 +618,40 @@ mod mac {
             return String::new();
         };
         let _ = AXUIElementSetMessagingTimeout(app.0, AX_MESSAGING_TIMEOUT_SECS);
-        copy_string_attr(app.0, kAXTitleAttribute).unwrap_or_default()
+        copy_string_attr(app.0, kax("AXTitle")).unwrap_or_default()
+    }
+
+    /// The frontmost application's pid from LaunchServices (`lsappinfo`).
+    ///
+    /// `lsappinfo front` prints an ASN (`ASN:0x0-0x…:`); `lsappinfo info
+    /// -only pid <asn>` prints `"pid"=<n>`.
+    fn front_pid_lsappinfo() -> Option<i32> {
+        let asn = std::process::Command::new("/usr/bin/lsappinfo")
+            .arg("front")
+            .output()
+            .ok()?;
+        if !asn.status.success() {
+            return None;
+        }
+        let asn = String::from_utf8_lossy(&asn.stdout).trim().to_string();
+        if asn.is_empty() {
+            return None;
+        }
+        let info = std::process::Command::new("/usr/bin/lsappinfo")
+            .args(["info", "-only", "pid", &asn])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&info.stdout);
+        for line in text.lines() {
+            if let Some((_, v)) = line.split_once('=') {
+                if let Ok(p) = v.trim().trim_matches('"').parse::<i32>() {
+                    if p > 0 {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The macOS implementation of [`super::read_frontmost`].
@@ -615,34 +665,64 @@ mod mac {
         // SAFETY: the AX C API is called on retained CF objects; every pointer
         // is NULL-checked before use and released through `CfRef`.
         unsafe {
-            // 1) The system-wide element gives us the focused application.
-            let sys = CfRef::new(AXUIElementCreateSystemWide())?;
-            let _ = AXUIElementSetMessagingTimeout(sys.0, AX_MESSAGING_TIMEOUT_SECS);
+            let dbg = std::env::var_os("LSR_AX_DEBUG").is_some();
 
-            let mut focused_app: *mut c_void = std::ptr::null_mut();
-            let err = AXUIElementCopyAttributeValue(
-                sys.0,
-                kAXFocusedApplicationAttribute,
-                &mut focused_app,
-            );
-            if err != K_AX_ERROR_SUCCESS || focused_app.is_null() {
-                return None;
+            // 1) The application element. Prefer the system-wide focused
+            //    application; if that fails (it returns kAXErrorCannotComplete
+            //    when the caller is not attached to the GUI session, e.g. run
+            //    over SSH), ask LaunchServices for the frontmost app's pid and
+            //    build the application element from that.
+            let mut focused_app: Option<CfRef> = None;
+            let mut pid: i32 = 0;
+            if let Some(sys) = CfRef::new(AXUIElementCreateSystemWide()) {
+                let _ = AXUIElementSetMessagingTimeout(sys.0, AX_MESSAGING_TIMEOUT_SECS);
+                let mut app: *mut c_void = std::ptr::null_mut();
+                let err = AXUIElementCopyAttributeValue(
+                    sys.0,
+                    kax("AXFocusedApplication"),
+                    &mut app,
+                );
+                if dbg {
+                    eprintln!("[ax] focusedApplication err={err} ptr_null={}", app.is_null());
+                }
+                if err == K_AX_ERROR_SUCCESS && !app.is_null() {
+                    if let Some(a) = CfRef::new(app) {
+                        let _ = AXUIElementSetMessagingTimeout(a.0, AX_MESSAGING_TIMEOUT_SECS);
+                        pid = copy_int_attr(a.0, kax("AXPID")).unwrap_or(0);
+                        focused_app = Some(a);
+                    }
+                }
             }
-            let focused_app = CfRef::new(focused_app)?;
-            let _ = AXUIElementSetMessagingTimeout(focused_app.0, AX_MESSAGING_TIMEOUT_SECS);
-            let pid = copy_int_attr(focused_app.0, kAXPidAttribute).unwrap_or(0);
+            if focused_app.is_none() {
+                pid = front_pid_lsappinfo().unwrap_or(0);
+                if dbg {
+                    eprintln!("[ax] fallback lsappinfo front pid={pid}");
+                }
+                if pid <= 0 {
+                    return None;
+                }
+                focused_app = CfRef::new(AXUIElementCreateApplication(pid));
+                if let Some(a) = &focused_app {
+                    let _ = AXUIElementSetMessagingTimeout(a.0, AX_MESSAGING_TIMEOUT_SECS);
+                }
+            }
+            let focused_app = focused_app?;
 
             // 2) The window: the focused window, else the app's main window.
             let mut window: *mut c_void = std::ptr::null_mut();
-            if AXUIElementCopyAttributeValue(focused_app.0, kAXFocusedWindowAttribute, &mut window)
-                != K_AX_ERROR_SUCCESS
-                || window.is_null()
-            {
+            let fwin_err =
+                AXUIElementCopyAttributeValue(focused_app.0, kax("AXFocusedWindow"), &mut window);
+            if dbg {
+                eprintln!("[ax] focusedWindow err={fwin_err} ptr_null={}", window.is_null());
+            }
+            if fwin_err != K_AX_ERROR_SUCCESS || window.is_null() {
                 let mut main: *mut c_void = std::ptr::null_mut();
-                if AXUIElementCopyAttributeValue(focused_app.0, kAXMainWindowAttribute, &mut main)
-                    != K_AX_ERROR_SUCCESS
-                    || main.is_null()
-                {
+                let mwin_err =
+                    AXUIElementCopyAttributeValue(focused_app.0, kax("AXMainWindow"), &mut main);
+                if dbg {
+                    eprintln!("[ax] mainWindow err={mwin_err} ptr_null={}", main.is_null());
+                }
+                if mwin_err != K_AX_ERROR_SUCCESS || main.is_null() {
                     return None;
                 }
                 window = main;
@@ -664,7 +744,22 @@ mod mac {
 
             // 4) Project into the reader's shape. `visited + 1` accounts for
             // the window element itself, which the walk never counted.
-            let screen = screen_from_elements(&app_name(pid), "window", &title, &elements);
+            let app = app_name(pid);
+            if dbg {
+                eprintln!(
+                    "[ax] pid={pid} app={app:?} title={title:?} visited={visited} elements={} children={}",
+                    elements.len(),
+                    children_of(window.0).len()
+                );
+            }
+            let screen = screen_from_elements(&app, "window", &title, &elements);
+            if dbg {
+                eprintln!(
+                    "[ax] labelled={} summary_len={}",
+                    screen_labelled_count(&screen),
+                    screen.summary.len()
+                );
+            }
             if screen_labelled_count(&screen) == 0 && title.trim().is_empty() {
                 return None;
             }
